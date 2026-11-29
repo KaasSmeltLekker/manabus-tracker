@@ -47,6 +47,21 @@ const {
 
 const query = ref("");
 
+const TRANSIT_MAPS: Record<string, { href: string; meta: string }> = {
+  "1": { href: "https://s.id/TransitMapYK", meta: "s.id/TransitMapYK" },
+  "0": { href: "https://s.id/TransitMapSM", meta: "s.id/TransitMapSM" },
+  "60": {
+    href: "https://ugc.production.linktr.ee/7ba7e0ca-cd46-43ef-a397-9663ac127138_20261102-Peta-Solo.pdf",
+    meta: "Peta Solo",
+  },
+  "15": {
+    href: "https://upload.wikimedia.org/wikipedia/commons/0/09/Bus_Map_of_Denpasar_Raya.pdf",
+    meta: "Bus Map of Denpasar Raya",
+  },
+};
+
+const transitMap = computed(() => TRANSIT_MAPS[pref.value] ?? null);
+
 const normalizedQuery = computed(() => query.value.trim().toLowerCase());
 
 function normalizeSearchText(raw: string): string {
@@ -230,15 +245,15 @@ function onSelectStop(stop: BusStop, preferredCode?: string, targetCity?: CityId
       </button>
 
       <a
-        v-if="pref === '1' && !normalizedQuery"
+        v-if="transitMap && !normalizedQuery"
         class="transit-map-btn"
-        href="https://s.id/TransitMapYK"
+        :href="transitMap.href"
         target="_blank"
         rel="noopener noreferrer"
       >
         <span class="info">
           <span class="name">Peta Transportasi Umum</span>
-          <span class="meta">s.id/TransitMapYK</span>
+          <span class="meta">{{ transitMap.meta }}</span>
         </span>
       </a>
 
@@ -428,10 +443,10 @@ function onSelectStop(stop: BusStop, preferredCode?: string, targetCity?: CityId
 }
 .transit-map-btn {
   width: 100%;
-  background: #eab308;
+  background: var(--city-accent);
   border: 1px solid transparent;
   border-radius: 14px;
-  color: #0f172a;
+  color: var(--city-accent-fg);
   text-decoration: none;
   font: inherit;
   text-align: left;
@@ -445,14 +460,15 @@ function onSelectStop(stop: BusStop, preferredCode?: string, targetCity?: CityId
   transition: background-color 140ms ease;
 }
 .transit-map-btn:hover {
-  background: #facc15;
+  background: var(--city-accent-hover);
 }
 .transit-map-btn .name {
-  color: #0f172a;
+  color: var(--city-accent-fg);
   font-weight: 700;
 }
 .transit-map-btn .meta {
-  color: rgba(15, 23, 42, 0.72);
+  color: var(--city-accent-fg);
+  opacity: 0.78;
 }
 .card-group {
   list-style: none;
