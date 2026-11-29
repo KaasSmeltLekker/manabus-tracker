@@ -104,8 +104,14 @@ const terminusStopIds = computed(() => {
 });
 
 function isTerminus(stop: BusStop, idx: number): boolean {
-  return idx === 0 || terminusStopIds.value.has(stop.sh_id);
+  return (
+    idx === 0 ||
+    idx === visibleStops.value.length - 1 ||
+    terminusStopIds.value.has(stop.sh_id)
+  );
 }
+
+const uniqueStopCount = computed(() => new Set(visibleStops.value.map((s) => s.sh_id)).size);
 
 const busList = computed(() =>
   Object.values(visibleBuses.value).sort((a, b) => {
@@ -271,7 +277,7 @@ const otherRoutesByStopId = computed(() => {
       </div>
 
       <div class="meta-row">
-        <span>{{ busList.length }} armada | {{ visibleStops.length }} pemberhentian</span>
+        <span>{{ busList.length }} armada | {{ uniqueStopCount }} pemberhentian</span>
         <span v-if="operatingHours">Jam operasional: {{ operatingHours }}</span>
       </div>
 

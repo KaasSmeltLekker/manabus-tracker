@@ -26,7 +26,14 @@ const OPERATORS: &[(&str, i64)] = &[
     ("12", 8 * 3600),
     ("13", 7 * 3600),
     ("15", 8 * 3600),
+    ("59", 7 * 3600),
+    ("60", 7 * 3600),
+    ("61", 8 * 3600),
+    ("63", 7 * 3600),
+    ("64", 7 * 3600),
     ("70", 7 * 3600),
+    ("71", 8 * 3600),
+    ("100", 8 * 3600),
     ("3501", 7 * 3600),
     ("3502", 7 * 3600),
 ];
@@ -58,37 +65,37 @@ pub struct Bus {
 }
 
 #[derive(Deserialize, Debug)]
-struct RawBus {
-    id: String,
+pub(crate) struct RawBus {
+    pub(crate) id: String,
     #[serde(default)]
-    name: Option<String>,
+    pub(crate) name: Option<String>,
     #[serde(default)]
-    plate_number: Option<String>,
+    pub(crate) plate_number: Option<String>,
     #[serde(default, deserialize_with = "de_num")]
-    lat: Option<f64>,
+    pub(crate) lat: Option<f64>,
     #[serde(default, deserialize_with = "de_num")]
-    lng: Option<f64>,
+    pub(crate) lng: Option<f64>,
     #[serde(default, deserialize_with = "de_num")]
-    angle: Option<f64>,
+    pub(crate) angle: Option<f64>,
     #[serde(default, deserialize_with = "de_num")]
-    speed: Option<f64>,
+    pub(crate) speed: Option<f64>,
     #[serde(default)]
-    kor: Option<String>,
+    pub(crate) kor: Option<String>,
     #[serde(default)]
-    toward: Option<String>,
+    pub(crate) toward: Option<String>,
     #[serde(default)]
-    dt_server: Option<String>,
+    pub(crate) dt_server: Option<String>,
     #[serde(default, deserialize_with = "de_num")]
-    ago: Option<f64>,
+    pub(crate) ago: Option<f64>,
     #[serde(default, deserialize_with = "de_num")]
-    passenger: Option<f64>,
+    pub(crate) passenger: Option<f64>,
     #[serde(default)]
-    new_shel_t: Option<String>,
+    pub(crate) new_shel_t: Option<String>,
     #[serde(default)]
-    old_shel_t: Option<String>,
+    pub(crate) old_shel_t: Option<String>,
 }
 
-fn de_num<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+pub(crate) fn de_num<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
     Ok(match Option::<serde_json::Value>::deserialize(d)? {
         Some(serde_json::Value::Number(n)) => n.as_f64(),
         Some(serde_json::Value::String(s)) => s.trim().parse().ok(),
@@ -187,7 +194,7 @@ impl LiveCache {
             .collect()
     }
 
-    fn ingest(&self, pref: &str, raw: RawBus, now: i64) -> Option<Bus> {
+    pub(crate) fn ingest(&self, pref: &str, raw: RawBus, now: i64) -> Option<Bus> {
         let offset = operator_offset(pref)?;
         let lat = raw.lat?;
         let lng = raw.lng?;
@@ -301,11 +308,11 @@ fn with_age(mut bus: Bus, fix_unix: i64, stopped_since: Option<i64>, now: i64) -
     bus
 }
 
-fn operator_offset(pref: &str) -> Option<i64> {
+pub(crate) fn operator_offset(pref: &str) -> Option<i64> {
     OPERATORS.iter().find(|(p, _)| *p == pref).map(|(_, o)| *o)
 }
 
-fn room(pref: &str) -> String {
+pub(crate) fn room(pref: &str) -> String {
     format!("pref:{pref}")
 }
 

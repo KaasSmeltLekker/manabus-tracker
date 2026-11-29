@@ -24,6 +24,21 @@ const PUBLIC_RATE_WINDOW: Duration = Duration::from_secs(60);
 const PUBLIC_LIMITER_MAX_KEYS: usize = 4096;
 const PARKED_AFTER_S: i64 = 10 * 60;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CitySource {
+    Brt,
+    TemanBus { bts_id: &'static str },
+}
+
+impl CitySource {
+    fn source_name(self) -> &'static str {
+        match self {
+            CitySource::Brt => "brt",
+            CitySource::TemanBus { .. } => "temanbus",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct CityMeta {
     slug: &'static str,
@@ -33,6 +48,7 @@ struct CityMeta {
     short_code: &'static str,
     center: [f64; 2],
     aliases: &'static [&'static str],
+    source: CitySource,
 }
 
 const CITIES: &[CityMeta] = &[
@@ -44,6 +60,7 @@ const CITIES: &[CityMeta] = &[
         short_code: "SB",
         center: [-7.2575, 112.7521],
         aliases: &["surabaya", "sby", "sb", "3501"],
+        source: CitySource::Brt,
     },
     CityMeta {
         slug: "yogyakarta",
@@ -53,6 +70,7 @@ const CITIES: &[CityMeta] = &[
         short_code: "YK",
         center: [-7.7956, 110.3695],
         aliases: &["yogyakarta", "jogja", "yk", "1"],
+        source: CitySource::Brt,
     },
     CityMeta {
         slug: "semarang",
@@ -62,6 +80,7 @@ const CITIES: &[CityMeta] = &[
         short_code: "SMG",
         center: [-7.038243, 110.395329],
         aliases: &["semarang", "smg", "0"],
+        source: CitySource::Brt,
     },
     CityMeta {
         slug: "jateng",
@@ -71,6 +90,7 @@ const CITIES: &[CityMeta] = &[
         short_code: "JT",
         center: [-7.370373, 110.07534],
         aliases: &["jateng", "jawa-tengah", "jt", "3"],
+        source: CitySource::Brt,
     },
     CityMeta {
         slug: "batam",
@@ -80,6 +100,7 @@ const CITIES: &[CityMeta] = &[
         short_code: "BTM",
         center: [1.088486, 104.031265],
         aliases: &["batam", "btm", "4"],
+        source: CitySource::Brt,
     },
     CityMeta {
         slug: "jatim",
@@ -89,6 +110,7 @@ const CITIES: &[CityMeta] = &[
         short_code: "JTM",
         center: [-7.350171, 112.575799],
         aliases: &["jatim", "jawa-timur", "jtm", "5"],
+        source: CitySource::Brt,
     },
     CityMeta {
         slug: "tangerang",
@@ -98,6 +120,7 @@ const CITIES: &[CityMeta] = &[
         short_code: "TNG",
         center: [-6.180141, 106.633685],
         aliases: &["tangerang", "tng", "tayo", "6"],
+        source: CitySource::Brt,
     },
     CityMeta {
         slug: "pekanbaru",
@@ -107,6 +130,7 @@ const CITIES: &[CityMeta] = &[
         short_code: "PKU",
         center: [0.500945, 101.448804],
         aliases: &["pekanbaru", "pku", "70"],
+        source: CitySource::Brt,
     },
     CityMeta {
         slug: "banjarmasin",
@@ -116,6 +140,7 @@ const CITIES: &[CityMeta] = &[
         short_code: "BJM",
         center: [-3.314916, 114.58788],
         aliases: &["banjarmasin", "bjm", "7"],
+        source: CitySource::Brt,
     },
     CityMeta {
         slug: "aceh",
@@ -125,6 +150,7 @@ const CITIES: &[CityMeta] = &[
         short_code: "ACH",
         center: [5.528812, 95.326565],
         aliases: &["aceh", "koetaradja", "banda-aceh", "9"],
+        source: CitySource::Brt,
     },
     CityMeta {
         slug: "banjarbaru",
@@ -134,6 +160,7 @@ const CITIES: &[CityMeta] = &[
         short_code: "BJB",
         center: [-3.445954, 114.785569],
         aliases: &["banjarbaru", "bjb", "10"],
+        source: CitySource::Brt,
     },
     CityMeta {
         slug: "donggala",
@@ -143,6 +170,7 @@ const CITIES: &[CityMeta] = &[
         short_code: "DGL",
         center: [-0.767792, 119.76567],
         aliases: &["donggala", "dgl", "11"],
+        source: CitySource::Brt,
     },
     CityMeta {
         slug: "palu",
@@ -152,6 +180,7 @@ const CITIES: &[CityMeta] = &[
         short_code: "PLW",
         center: [-0.814841, 119.875584],
         aliases: &["palu", "plw", "12"],
+        source: CitySource::Brt,
     },
     CityMeta {
         slug: "palembang",
@@ -161,6 +190,7 @@ const CITIES: &[CityMeta] = &[
         short_code: "PLG",
         center: [-2.964593, 104.742944],
         aliases: &["palembang", "plg", "13"],
+        source: CitySource::Brt,
     },
     CityMeta {
         slug: "medan",
@@ -170,6 +200,7 @@ const CITIES: &[CityMeta] = &[
         short_code: "MDN",
         center: [3.642671, 98.682589],
         aliases: &["medan", "mdn", "3502"],
+        source: CitySource::Brt,
     },
     CityMeta {
         slug: "bali",
@@ -179,6 +210,77 @@ const CITIES: &[CityMeta] = &[
         short_code: "BAL",
         center: [-8.657325, 115.220325],
         aliases: &["bali", "dewata", "denpasar", "15"],
+        source: CitySource::Brt,
+    },
+    CityMeta {
+        slug: "banyumas",
+        pref: "59",
+        name: "Kab. Banyumas",
+        operator: "Trans Banyumas",
+        short_code: "BMS",
+        center: [-7.428331, 109.236722],
+        aliases: &["banyumas", "purwokerto", "bms", "59"],
+        source: CitySource::TemanBus { bts_id: "3" },
+    },
+    CityMeta {
+        slug: "solo",
+        pref: "60",
+        name: "Kota Surakarta",
+        operator: "Batik Solo Trans",
+        short_code: "SOC",
+        center: [-7.562046, 110.812096],
+        aliases: &["solo", "surakarta", "bst", "soc", "60"],
+        source: CitySource::TemanBus { bts_id: "8" },
+    },
+    CityMeta {
+        slug: "banjarbakula",
+        pref: "61",
+        name: "Kota Banjarmasin",
+        operator: "Trans Banjarbakula",
+        short_code: "BKL",
+        center: [-3.426123, 114.71136],
+        aliases: &["banjarbakula", "trans-banjarbakula", "bkl", "61"],
+        source: CitySource::TemanBus { bts_id: "27" },
+    },
+    CityMeta {
+        slug: "bandung",
+        pref: "63",
+        name: "Kota Bandung",
+        operator: "Metro Jabar Trans",
+        short_code: "BDO",
+        center: [-6.925593, 107.607578],
+        aliases: &["bandung", "mjt", "bdo", "63"],
+        source: CitySource::TemanBus { bts_id: "26" },
+    },
+    CityMeta {
+        slug: "trans-musi",
+        pref: "64",
+        name: "Kota Palembang",
+        operator: "Trans Musi",
+        short_code: "MSI",
+        center: [-2.97031, 104.733857],
+        aliases: &["trans-musi", "musi", "palembang-bts", "msi", "64"],
+        source: CitySource::TemanBus { bts_id: "44" },
+    },
+    CityMeta {
+        slug: "balikpapan",
+        pref: "71",
+        name: "Kota Balikpapan",
+        operator: "Balikpapan City Trans",
+        short_code: "BPN",
+        center: [-1.253674, 116.85239],
+        aliases: &["balikpapan", "bct", "bpn", "71"],
+        source: CitySource::TemanBus { bts_id: "29" },
+    },
+    CityMeta {
+        slug: "manado",
+        pref: "100",
+        name: "Kota Manado",
+        operator: "Trans Manado",
+        short_code: "MDC",
+        center: [1.488675, 124.860216],
+        aliases: &["manado", "mdc", "100"],
+        source: CitySource::TemanBus { bts_id: "59" },
     },
 ];
 
@@ -342,6 +444,84 @@ fn city_not_found(rate: RateDecision) -> Response {
     )
 }
 
+fn temanbus_unavailable(rate: RateDecision) -> Response {
+    public_json(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({
+            "ok": false,
+            "error": "temanbus upstream not configured",
+        }),
+        "no-store",
+        rate,
+    )
+}
+
+async fn fetch_temanbus_routes(
+    state: Arc<AppState>,
+    bts_id: &'static str,
+    pref: &'static str,
+    rate: RateDecision,
+) -> Result<Value, Box<Response>> {
+    if state.temanbus.is_none() {
+        return Err(Box::new(temanbus_unavailable(rate)));
+    }
+    let bts_owned = bts_id.to_string();
+    let pref_owned = pref.to_string();
+    cached_json_value(
+        state,
+        format!("raw:tb:routes:{pref}"),
+        move |st| async move {
+            let client = st
+                .temanbus
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("temanbus disabled"))?;
+            client.fetch_routes(&bts_owned, &pref_owned).await
+        },
+    )
+    .await
+    .map_err(|status| {
+        Box::new(public_json(
+            status,
+            json!({ "ok": false, "error": "upstream unavailable" }),
+            "no-store",
+            rate,
+        ))
+    })
+}
+
+async fn fetch_temanbus_stops(
+    state: Arc<AppState>,
+    bts_id: &'static str,
+    pref: &'static str,
+    rate: RateDecision,
+) -> Result<Value, Box<Response>> {
+    if state.temanbus.is_none() {
+        return Err(Box::new(temanbus_unavailable(rate)));
+    }
+    let bts_owned = bts_id.to_string();
+    let pref_owned = pref.to_string();
+    cached_json_value(
+        state,
+        format!("raw:tb:stops:{pref}"),
+        move |st| async move {
+            let client = st
+                .temanbus
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("temanbus disabled"))?;
+            client.fetch_stops(&bts_owned, &pref_owned).await
+        },
+    )
+    .await
+    .map_err(|status| {
+        Box::new(public_json(
+            status,
+            json!({ "ok": false, "error": "upstream unavailable" }),
+            "no-store",
+            rate,
+        ))
+    })
+}
+
 async fn api_index(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -360,6 +540,7 @@ async fn api_index(
                 "name": c.name,
                 "operator": c.operator,
                 "short_code": c.short_code,
+                "source": c.source.source_name(),
             })
         })
         .collect();
@@ -409,6 +590,7 @@ async fn api_status(
         json!({
             "ok": true,
             "upstream_connected": state.upstream_health.is_connected(),
+            "temanbus_connected": state.temanbus_health.as_ref().map(|h| h.is_connected()),
             "last_event_age_s": state.upstream_health.last_event_age_s(now),
             "uptime_s": state.upstream_health.uptime_s(),
             "buses": buses,
@@ -438,6 +620,7 @@ async fn api_cities(
                 "name": c.name,
                 "operator": c.operator,
                 "short_code": c.short_code,
+                "source": c.source.source_name(),
                 "center": c.center,
                 "live_buses": counts.get(c.pref).copied().unwrap_or(0),
             })
@@ -460,6 +643,105 @@ struct CorridorsQuery {
     q: Option<String>,
 }
 
+fn corridor_matches_query(
+    needle: &str,
+    code: &str,
+    name: &str,
+    via: Option<&str>,
+    origin: &str,
+    toward: &str,
+) -> bool {
+    code.to_ascii_lowercase().contains(needle)
+        || name.to_ascii_lowercase().contains(needle)
+        || via.is_some_and(|v| v.to_ascii_lowercase().contains(needle))
+        || origin.to_ascii_lowercase().contains(needle)
+        || toward.to_ascii_lowercase().contains(needle)
+}
+
+struct TemanBusCorridorAcc {
+    id: Value,
+    code: String,
+    name: String,
+    origin: String,
+    toward: String,
+    operating_hours: Option<String>,
+    color: Option<String>,
+    polyline_a: Option<String>,
+    polyline_b: Option<String>,
+}
+
+fn group_temanbus_corridors(
+    rows: &[Value],
+    bus_counts: &HashMap<String, usize>,
+    query: Option<&str>,
+) -> Vec<Value> {
+    let mut order: Vec<String> = Vec::new();
+    let mut grouped: HashMap<String, TemanBusCorridorAcc> = HashMap::new();
+    for row in rows {
+        let code = corridor_str(row, &["kor", "kode", "corridor", "route_code"]);
+        if code.is_empty() {
+            continue;
+        }
+        let key = norm_code(&code);
+        let pts = opt_str(row.get("points"));
+        if let Some(acc) = grouped.get_mut(&key) {
+            if acc.polyline_b.is_none() {
+                acc.polyline_b = pts;
+            }
+            continue;
+        }
+        let name = corridor_str(row, &["route", "route_name"]);
+        let origin = corridor_str(row, &["origin"]);
+        let toward = corridor_str(row, &["toward"]);
+        let id = match row.get("route_id") {
+            Some(v) if !val_id(Some(v)).as_str().unwrap_or("").is_empty() => val_id(Some(v)),
+            _ => val_id(row.get("id")),
+        };
+        grouped.insert(
+            key.clone(),
+            TemanBusCorridorAcc {
+                id,
+                code,
+                name,
+                origin,
+                toward,
+                operating_hours: opt_str(row.get("jam_ops")).or_else(|| opt_str(row.get("jam_operasional"))),
+                color: opt_str(row.get("color")),
+                polyline_a: pts,
+                polyline_b: None,
+            },
+        );
+        order.push(key);
+    }
+
+    let mut data = Vec::new();
+    for key in order {
+        let Some(acc) = grouped.get(&key) else {
+            continue;
+        };
+        if let Some(needle) = query {
+            if !corridor_matches_query(needle, &acc.code, &acc.name, None, &acc.origin, &acc.toward) {
+                continue;
+            }
+        }
+        let active_buses = bus_counts.get(&key).copied().unwrap_or(0);
+        data.push(json!({
+            "id": acc.id,
+            "code": acc.code,
+            "name": if acc.name.is_empty() { Value::String(acc.code.clone()) } else { Value::String(acc.name.clone()) },
+            "via": Value::Null,
+            "origin": if acc.origin.is_empty() { Value::Null } else { Value::String(acc.origin.clone()) },
+            "toward": if acc.toward.is_empty() { Value::Null } else { Value::String(acc.toward.clone()) },
+            "operating_hours": acc.operating_hours,
+            "color": acc.color,
+            "polyline_a": acc.polyline_a,
+            "polyline_b": acc.polyline_b,
+            "active_buses": active_buses,
+        }));
+    }
+    data
+}
+
 async fn api_corridors(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -473,24 +755,6 @@ async fn api_corridors(
     };
     let Some(city) = resolve_city(&city_raw) else {
         return city_not_found(rate);
-    };
-    let pref = city.pref.to_string();
-    let payload = match cached_json_value(
-        state.clone(),
-        format!("raw:getCorridor:{pref}"),
-        move |st| async move { fetch_with_pref(&st, "getCorridor", &pref).await },
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(status) => {
-            return public_json(
-                status,
-                json!({ "ok": false, "error": "upstream unavailable" }),
-                "no-store",
-                rate,
-            );
-        }
     };
     let now = crate::socket_bridge::now_unix();
     let buses = state.live.snapshot(city.pref, now);
@@ -511,48 +775,78 @@ async fn api_corridors(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_lowercase());
-    let rows = payload
-        .get("data")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut data = Vec::new();
-    for row in &rows {
-        let code = corridor_str(row, &["kor", "kode", "corridor", "route_code"]);
-        if code.is_empty() || (city.pref == "3501" && norm_code(&code) == "SBT") {
-            continue;
+
+    let data = match city.source {
+        CitySource::TemanBus { bts_id } => {
+            let payload = match fetch_temanbus_routes(state.clone(), bts_id, city.pref, rate).await {
+                Ok(v) => v,
+                Err(resp) => return *resp,
+            };
+            let rows = payload
+                .get("data")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            group_temanbus_corridors(&rows, &bus_counts, query.as_deref())
         }
-        let name = corridor_str(row, &["route_name"]);
-        let via = opt_str(row.get("via"));
-        let origin = corridor_str(row, &["origin"]);
-        let toward = corridor_str(row, &["toward"]);
-        if let Some(needle) = &query {
-            let matches = code.to_ascii_lowercase().contains(needle)
-                || name.to_ascii_lowercase().contains(needle)
-                || via
-                    .as_deref()
-                    .is_some_and(|v| v.to_ascii_lowercase().contains(needle))
-                || origin.to_ascii_lowercase().contains(needle)
-                || toward.to_ascii_lowercase().contains(needle);
-            if !matches {
-                continue;
+        CitySource::Brt => {
+            let pref = city.pref.to_string();
+            let payload = match cached_json_value(
+                state.clone(),
+                format!("raw:getCorridor:{pref}"),
+                move |st| async move { fetch_with_pref(&st, "getCorridor", &pref).await },
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(status) => {
+                    return public_json(
+                        status,
+                        json!({ "ok": false, "error": "upstream unavailable" }),
+                        "no-store",
+                        rate,
+                    );
+                }
+            };
+            let rows = payload
+                .get("data")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut list = Vec::new();
+            for row in &rows {
+                let code = corridor_str(row, &["kor", "kode", "corridor", "route_code"]);
+                if code.is_empty() || (city.pref == "3501" && norm_code(&code) == "SBT") {
+                    continue;
+                }
+                let name = corridor_str(row, &["route_name"]);
+                let via = opt_str(row.get("via"));
+                let origin = corridor_str(row, &["origin"]);
+                let toward = corridor_str(row, &["toward"]);
+                if let Some(needle) = &query {
+                    if !corridor_matches_query(needle, &code, &name, via.as_deref(), &origin, &toward) {
+                        continue;
+                    }
+                }
+                let active_buses = bus_counts.get(&norm_code(&code)).copied().unwrap_or(0);
+                list.push(json!({
+                    "id": val_id(row.get("id")),
+                    "code": code,
+                    "name": if name.is_empty() { Value::String(code.clone()) } else { Value::String(name) },
+                    "via": via,
+                    "origin": if origin.is_empty() { Value::Null } else { Value::String(origin) },
+                    "toward": if toward.is_empty() { Value::Null } else { Value::String(toward) },
+                    "operating_hours": opt_str(row.get("jam_operasional")),
+                    "color": opt_str(row.get("color")),
+                    "polyline_a": opt_str(row.get("points_a")),
+                    "polyline_b": opt_str(row.get("points_b")),
+                    "active_buses": active_buses,
+                }));
             }
+            list
         }
-        let active_buses = bus_counts.get(&norm_code(&code)).copied().unwrap_or(0);
-        data.push(json!({
-            "id": val_id(row.get("id")),
-            "code": code,
-            "name": if name.is_empty() { Value::String(code.clone()) } else { Value::String(name) },
-            "via": via,
-            "origin": if origin.is_empty() { Value::Null } else { Value::String(origin) },
-            "toward": if toward.is_empty() { Value::Null } else { Value::String(toward) },
-            "operating_hours": opt_str(row.get("jam_operasional")),
-            "color": opt_str(row.get("color")),
-            "polyline_a": opt_str(row.get("points_a")),
-            "polyline_b": opt_str(row.get("points_b")),
-            "active_buses": active_buses,
-        }));
-    }
+    };
+
     public_json(
         StatusCode::OK,
         json!({
@@ -586,22 +880,32 @@ async fn api_stops(
     let Some(city) = resolve_city(&city_raw) else {
         return city_not_found(rate);
     };
-    let pref = city.pref.to_string();
-    let payload = match cached_json_value(
-        state.clone(),
-        format!("raw:getRoutes:{pref}"),
-        move |st| async move { fetch_with_pref(&st, "getRoutes", &pref).await },
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(status) => {
-            return public_json(
-                status,
-                json!({ "ok": false, "error": "upstream unavailable" }),
-                "no-store",
-                rate,
-            );
+    let payload = match city.source {
+        CitySource::TemanBus { bts_id } => {
+            match fetch_temanbus_stops(state.clone(), bts_id, city.pref, rate).await {
+                Ok(v) => v,
+                Err(resp) => return *resp,
+            }
+        }
+        CitySource::Brt => {
+            let pref = city.pref.to_string();
+            match cached_json_value(
+                state.clone(),
+                format!("raw:getRoutes:{pref}"),
+                move |st| async move { fetch_with_pref(&st, "getRoutes", &pref).await },
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(status) => {
+                    return public_json(
+                        status,
+                        json!({ "ok": false, "error": "upstream unavailable" }),
+                        "no-store",
+                        rate,
+                    );
+                }
+            }
         }
     };
     let filter_corridor = q
@@ -678,6 +982,9 @@ async fn api_buses(
     let Some(city) = resolve_city(&city_raw) else {
         return city_not_found(rate);
     };
+    if matches!(city.source, CitySource::TemanBus { .. }) && state.temanbus.is_none() {
+        return temanbus_unavailable(rate);
+    }
     let include_stale = q.include_stale.unwrap_or(true);
     let filter_corridor = q
         .corridor
@@ -765,6 +1072,91 @@ async fn api_corridor_stops(
             );
         }
     };
+    let target_norm = norm_code(code_trim);
+
+    if let CitySource::TemanBus { bts_id } = city.source {
+        let routes_payload = match fetch_temanbus_routes(state.clone(), bts_id, city.pref, rate).await {
+            Ok(v) => v,
+            Err(resp) => return *resp,
+        };
+        let route_rows = routes_payload
+            .get("data")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let legs: Vec<&Value> = route_rows
+            .iter()
+            .filter(|row| {
+                let code = corridor_str(row, &["kor", "kode", "corridor", "route_code"]);
+                norm_code(&code) == target_norm
+            })
+            .collect();
+        if legs.is_empty() {
+            return public_json(
+                StatusCode::NOT_FOUND,
+                json!({ "ok": false, "error": "corridor not found" }),
+                "no-store",
+                rate,
+            );
+        }
+        let canonical_code = corridor_str(legs[0], &["kor", "kode", "corridor", "route_code"]);
+        let leg = if dir == "a" { legs.first().copied() } else { legs.get(1).copied() };
+        let Some(leg_row) = leg else {
+            return public_json(
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "city": city.slug,
+                    "corridor": canonical_code,
+                    "direction": dir,
+                    "origin": Value::Null,
+                    "toward": Value::Null,
+                    "count": 0,
+                    "data": [],
+                }),
+                "public, max-age=60",
+                rate,
+            );
+        };
+        let origin = corridor_str(leg_row, &["origin"]);
+        let toward = corridor_str(leg_row, &["toward"]);
+        let fleet_route_id = val_id(leg_row.get("id"));
+        let stops_payload = match fetch_temanbus_stops(state.clone(), bts_id, city.pref, rate).await {
+            Ok(v) => v,
+            Err(resp) => return *resp,
+        };
+        let stop_rows = stops_payload
+            .get("data")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut data = Vec::new();
+        for row in &stop_rows {
+            if val_id(row.get("fleet_route_id")) != fleet_route_id {
+                continue;
+            }
+            let pos = data.len() + 1;
+            if let Some(stop) = normalize_stop_json(row, city.pref, Some(pos)) {
+                data.push(stop);
+            }
+        }
+        return public_json(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "city": city.slug,
+                "corridor": canonical_code,
+                "direction": dir,
+                "origin": if origin.is_empty() { Value::Null } else { Value::String(origin) },
+                "toward": if toward.is_empty() { Value::Null } else { Value::String(toward) },
+                "count": data.len(),
+                "data": data,
+            }),
+            "public, max-age=60",
+            rate,
+        );
+    }
+
     let pref = city.pref.to_string();
     let corridors_payload = match cached_json_value(
         state.clone(),
@@ -783,7 +1175,6 @@ async fn api_corridor_stops(
             );
         }
     };
-    let target_norm = norm_code(code_trim);
     let corridors = corridors_payload
         .get("data")
         .and_then(Value::as_array)
@@ -1018,9 +1409,12 @@ fn normalize_bus_json(bus: &Bus, pref: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::{
-        normalize_bus_json, resolve_city, PublicRateLimiter, PARKED_AFTER_S, PUBLIC_RATE_LIMIT,
+        group_temanbus_corridors, normalize_bus_json, resolve_city, CitySource,
+        PublicRateLimiter, PARKED_AFTER_S, PUBLIC_RATE_LIMIT,
     };
     use crate::socket_bridge::Bus;
+    use serde_json::{json, Value};
+    use std::collections::HashMap;
     use std::time::Instant;
 
     #[test]
@@ -1036,7 +1430,77 @@ mod tests {
         assert_eq!(resolve_city("jatim").unwrap().pref, "5");
         assert_eq!(resolve_city("bali").unwrap().pref, "15");
         assert_eq!(resolve_city("medan").unwrap().pref, "3502");
+        assert_eq!(resolve_city("banjarmasin").unwrap().pref, "7");
+        assert!(matches!(resolve_city("banjarmasin").unwrap().source, CitySource::Brt));
+        assert_eq!(resolve_city("palembang").unwrap().pref, "13");
+        assert!(matches!(resolve_city("palembang").unwrap().source, CitySource::Brt));
+
+        assert_eq!(resolve_city("banyumas").unwrap().pref, "59");
+        assert_eq!(resolve_city("purwokerto").unwrap().slug, "banyumas");
+        assert_eq!(resolve_city("solo").unwrap().pref, "60");
+        assert_eq!(resolve_city("banjarbakula").unwrap().pref, "61");
+        assert_eq!(resolve_city("bandung").unwrap().pref, "63");
+        assert_eq!(resolve_city("trans-musi").unwrap().pref, "64");
+        assert_eq!(resolve_city("balikpapan").unwrap().pref, "71");
+        assert_eq!(resolve_city("manado").unwrap().pref, "100");
+        assert!(matches!(
+            resolve_city("bandung").unwrap().source,
+            CitySource::TemanBus { bts_id: "26" }
+        ));
         assert!(resolve_city("jakarta").is_none());
+    }
+
+    #[test]
+    fn groups_temanbus_route_legs_and_filters_query() {
+        let rows: Vec<Value> = vec![
+            json!({
+                "id": "1795",
+                "route_id": "542",
+                "kor": "K1BM",
+                "color": "#3b79be",
+                "points": "polyA",
+                "route": "Terminal Pasar PON - Terminal Ajibarang",
+                "origin": "TERMINAL PASAR PON",
+                "toward": "TERMINAL AJIBARANG",
+                "jam_ops": "04:30 - 20:30"
+            }),
+            json!({
+                "id": "1796",
+                "route_id": "542",
+                "kor": "K1BM",
+                "color": "#3b79be",
+                "points": "polyB",
+                "route": "Terminal Pasar PON - Terminal Ajibarang",
+                "origin": "TERMINAL AJIBARANG",
+                "toward": "TERMINAL PASAR PON",
+                "jam_ops": "04:30 - 20:30"
+            }),
+            json!({
+                "id": "1803",
+                "route_id": "543",
+                "kor": "K2BM",
+                "color": "#ef302d",
+                "points": "poly2",
+                "route": "Notog - Baturraden",
+                "origin": "TERMINAL NOTOG",
+                "toward": "TERMINAL BATURRADEN",
+                "jam_ops": "05:00 - 20:00"
+            }),
+        ];
+        let mut counts = HashMap::new();
+        counts.insert("K1BM".to_string(), 7);
+        let all = group_temanbus_corridors(&rows, &counts, None);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0]["code"], "K1BM");
+        assert_eq!(all[0]["polyline_a"], "polyA");
+        assert_eq!(all[0]["polyline_b"], "polyB");
+        assert_eq!(all[0]["active_buses"], 7);
+        assert_eq!(all[1]["code"], "K2BM");
+        assert_eq!(all[1]["polyline_b"], Value::Null);
+
+        let filtered = group_temanbus_corridors(&rows, &counts, Some("ajibarang"));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0]["code"], "K1BM");
     }
 
     #[test]

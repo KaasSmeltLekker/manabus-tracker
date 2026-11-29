@@ -404,15 +404,34 @@ function inCodeSets(
   return sets.codes.has(code) || sets.compact.has(compactCode(code));
 }
 
-function mergeCombinedStops(legs: BusStop[][]): BusStop[] {
+function sameStopIdentity(a: BusStop, b: BusStop): boolean {
+  if (a.sh_id === b.sh_id) return true;
+  return (
+    a.sh_name.trim().toLowerCase() === b.sh_name.trim().toLowerCase() &&
+    a.lat.toFixed(3) === b.lat.toFixed(3) &&
+    a.lng.toFixed(3) === b.lng.toFixed(3)
+  );
+}
+
+function mergeCombinedStops(legA: BusStop[], legB: BusStop[], extras: BusStop[]): BusStop[] {
   const seenId = new Set<string>();
   const seenNameCoord = new Set<string>();
   const out: BusStop[] = [];
-  for (const list of legs) {
-    for (const stop of list) {
-      if (seenId.has(stop.sh_id)) continue;
+  const lists = [legA, legB, extras];
+  const closingLeg = legB.length > 0 ? legB : legA.length >= 2 ? legA : null;
+
+  for (const list of lists) {
+    for (let i = 0; i < list.length; i++) {
+      const stop = list[i];
+      const isClosingStop = list === closingLeg && i === list.length - 1;
       const nameKey = `${stop.sh_name.trim().toLowerCase()}|${stop.lat.toFixed(3)},${stop.lng.toFixed(3)}`;
-      if (seenNameCoord.has(nameKey)) continue;
+      const alreadySeen = seenId.has(stop.sh_id) || seenNameCoord.has(nameKey);
+      if (alreadySeen) {
+        if (isClosingStop && out.length >= 2 && !sameStopIdentity(out[out.length - 1], stop)) {
+          out.push(stop);
+        }
+        continue;
+      }
       seenId.add(stop.sh_id);
       seenNameCoord.add(nameKey);
       out.push(stop);
@@ -619,7 +638,7 @@ export const useBusStore = defineStore("buses", {
               s.pref,
             )
         : [];
-      return mergeCombinedStops([legA, legB, corridorStops]);
+      return mergeCombinedStops(legA, legB, corridorStops);
     },
     corridorLines: (s): CorridorLine[] => {
       const lines: CorridorLine[] = [];

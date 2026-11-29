@@ -513,6 +513,7 @@ function syncStops() {
     typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
 
   for (const stop of visibleStops.value) {
+    if (stopMarkers.has(stop.sh_id)) continue;
     const isActive = props.activeStopId === stop.sh_id;
     const style = stopStyleFor(isActive, filtered, touch, activeColor ?? stop.color);
     const marker = L.circleMarker([stop.lat, stop.lng], {

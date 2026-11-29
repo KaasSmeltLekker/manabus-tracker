@@ -2,6 +2,7 @@ mod admin;
 mod crypto;
 mod public_api;
 mod socket_bridge;
+mod temanbus;
 
 use admin::{
     apply_corridor_overrides, apply_leg_stop_overrides, apply_stop_overrides, extract_secret,
@@ -97,6 +98,8 @@ pub(crate) struct AppState {
     pub(crate) admin_store: AdminStore,
     pub(crate) live: socket_bridge::LiveCache,
     pub(crate) upstream_health: socket_bridge::UpstreamHealth,
+    pub(crate) temanbus: Option<Arc<temanbus::TemanBusClient>>,
+    pub(crate) temanbus_health: Option<socket_bridge::UpstreamHealth>,
     io: SocketIo,
     token_cache: RwLock<Option<(String, Instant)>>,
     token_refresh_lock: Mutex<()>,
@@ -271,6 +274,15 @@ async fn main() -> anyhow::Result<()> {
         upstream_health.clone(),
     );
 
+    let temanbus = temanbus::TemanBusClient::from_env(http.clone());
+    let temanbus_health = if let Some(tb) = temanbus.as_ref().filter(|c| c.stream_api_base().is_some()) {
+        let tb_health = socket_bridge::UpstreamHealth::new();
+        temanbus::spawn_stream(tb.clone(), io.clone(), live.clone(), tb_health.clone());
+        Some(tb_health)
+    } else {
+        None
+    };
+
     let state = Arc::new(AppState {
         http,
         gps_api_base: std::env::var("GPS_API_BASE")?,
@@ -283,6 +295,8 @@ async fn main() -> anyhow::Result<()> {
         admin_store,
         live,
         upstream_health,
+        temanbus,
+        temanbus_health,
         io,
         token_cache: RwLock::new(None),
         token_refresh_lock: Mutex::new(()),

@@ -39,6 +39,13 @@ Bisa pakai slug, singkatan, atau kode `pref`:
 | Bali | `bali`, `15` |
 | Pekanbaru | `pekanbaru`, `pku`, `70` |
 | Medan | `medan`, `mdn`, `3502` |
+| Banyumas (Teman Bus) | `banyumas`, `purwokerto`, `bms`, `59` |
+| Solo (Teman Bus) | `solo`, `surakarta`, `bst`, `soc`, `60` |
+| Banjarbakula (Teman Bus) | `banjarbakula`, `bkl`, `61` |
+| Bandung (Teman Bus) | `bandung`, `mjt`, `bdo`, `63` |
+| Palembang — Trans Musi (Teman Bus) | `trans-musi`, `musi`, `msi`, `64` |
+| Balikpapan (Teman Bus) | `balikpapan`, `bct`, `bpn`, `71` |
+| Manado (Teman Bus) | `manado`, `mdc`, `100` |
 
 ## Contoh
 
