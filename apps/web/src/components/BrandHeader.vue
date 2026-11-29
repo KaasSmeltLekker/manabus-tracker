@@ -204,6 +204,18 @@ onBeforeUnmount(() => {
   background: #c2410c;
   color: #ffffff;
 }
+.brand-bar.city-semarang {
+  background: #b91c1c;
+  color: #ffffff;
+}
+.brand-bar.city-solo {
+  background: #0f766e;
+  color: #ffffff;
+}
+.brand-bar.city-banyumas {
+  background: #0284c7;
+  color: #ffffff;
+}
 .brand-bar.mode-admin {
   background: #7f1d1d;
   color: #ffffff;

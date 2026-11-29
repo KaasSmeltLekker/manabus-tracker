@@ -354,7 +354,13 @@ watch(
                     ? "#15803d"
                     : route.city === "bali"
                       ? "#c2410c"
-                      : "#715d80";
+                      : route.city === "semarang"
+                        ? "#b91c1c"
+                        : route.city === "solo"
+                          ? "#0f766e"
+                          : route.city === "banyumas"
+                            ? "#0284c7"
+                            : "#715d80";
         themeMeta.setAttribute("content", nextThemeColor);
       }
     }
@@ -788,6 +794,27 @@ watch(
   --city-accent-fg: #ffffff;
   --active-ring-border: #c2410c;
   --active-ring-bg: rgba(194, 65, 12, 0.22);
+}
+:root[data-city="semarang"] {
+  --city-accent: #b91c1c;
+  --city-accent-hover: #dc2626;
+  --city-accent-fg: #ffffff;
+  --active-ring-border: #b91c1c;
+  --active-ring-bg: rgba(185, 28, 28, 0.22);
+}
+:root[data-city="solo"] {
+  --city-accent: #0f766e;
+  --city-accent-hover: #0d9488;
+  --city-accent-fg: #ffffff;
+  --active-ring-border: #0f766e;
+  --active-ring-bg: rgba(15, 118, 110, 0.22);
+}
+:root[data-city="banyumas"] {
+  --city-accent: #0284c7;
+  --city-accent-hover: #0ea5e9;
+  --city-accent-fg: #ffffff;
+  --active-ring-border: #0284c7;
+  --active-ring-bg: rgba(2, 132, 199, 0.22);
 }
 html,
 body,

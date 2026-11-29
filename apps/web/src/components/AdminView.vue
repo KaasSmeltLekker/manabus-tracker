@@ -130,7 +130,7 @@ const checkingAuth = ref(true);
 const authError = ref("");
 const resetModalScope = ref<"all" | "routes" | "stops" | "buses" | null>(null);
 
-type AdminPref = "3501" | "1" | "63" | "5" | "15";
+type AdminPref = "3501" | "1" | "63" | "5" | "15" | "0" | "60" | "59";
 
 const ADMIN_CITIES: { pref: AdminPref; label: string; short: string; cls: string }[] = [
   { pref: "3501", label: "Kota Surabaya", short: "SB", cls: "sb" },
@@ -138,6 +138,9 @@ const ADMIN_CITIES: { pref: AdminPref; label: string; short: string; cls: string
   { pref: "63", label: "Bandung", short: "BD", cls: "bd" },
   { pref: "5", label: "Jawa Timur", short: "JTM", cls: "jtm" },
   { pref: "15", label: "Bali", short: "DK", cls: "bl" },
+  { pref: "0", label: "Semarang", short: "SM", cls: "smg" },
+  { pref: "60", label: "Solo", short: "SLO", cls: "soc" },
+  { pref: "59", label: "Banyumas", short: "BMS", cls: "bms" },
 ];
 
 function adminCityLabel(pref: AdminPref): string {
@@ -4185,6 +4188,18 @@ onMounted(async () => {
 }
 .city-pill.active.bl {
   background: #c2410c;
+  color: #ffffff;
+}
+.city-pill.active.smg {
+  background: #b91c1c;
+  color: #ffffff;
+}
+.city-pill.active.soc {
+  background: #0f766e;
+  color: #ffffff;
+}
+.city-pill.active.bms {
+  background: #0284c7;
   color: #ffffff;
 }
 .top-actions {

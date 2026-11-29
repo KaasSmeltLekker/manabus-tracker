@@ -336,11 +336,17 @@ async fn main() -> anyhow::Result<()> {
             warm_entry(&warm_state, "routes:5".into(), || fetch_routes_merged(&warm_state, "5")),
             warm_entry(&warm_state, "corridors:15".into(), || fetch_corridors_merged(&warm_state, "15")),
             warm_entry(&warm_state, "routes:15".into(), || fetch_routes_merged(&warm_state, "15")),
+            warm_entry(&warm_state, "corridors:0".into(), || fetch_corridors_merged(&warm_state, "0")),
+            warm_entry(&warm_state, "routes:0".into(), || fetch_routes_merged(&warm_state, "0")),
         );
         if warm_state.temanbus.is_some() {
             tokio::join!(
                 warm_entry(&warm_state, "corridors:63".into(), || fetch_corridors_merged(&warm_state, "63")),
                 warm_entry(&warm_state, "routes:63".into(), || fetch_routes_merged(&warm_state, "63")),
+                warm_entry(&warm_state, "corridors:59".into(), || fetch_corridors_merged(&warm_state, "59")),
+                warm_entry(&warm_state, "routes:59".into(), || fetch_routes_merged(&warm_state, "59")),
+                warm_entry(&warm_state, "corridors:60".into(), || fetch_corridors_merged(&warm_state, "60")),
+                warm_entry(&warm_state, "routes:60".into(), || fetch_routes_merged(&warm_state, "60")),
             );
         }
         tracing::info!("cache prewarmed");

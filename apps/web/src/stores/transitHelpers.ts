@@ -98,14 +98,22 @@ export interface RawStop {
 
 interface Operator {
   pref: string;
-  city: "surabaya" | "yogyakarta" | "bandung" | "jatim" | "bali";
+  city: TargetCityId;
   shortCode: string;
   label: string;
   name: string;
   center: [number, number];
 }
 
-export type TargetCityId = "surabaya" | "yogyakarta" | "bandung" | "jatim" | "bali";
+export type TargetCityId =
+  | "surabaya"
+  | "yogyakarta"
+  | "bandung"
+  | "jatim"
+  | "bali"
+  | "semarang"
+  | "solo"
+  | "banyumas";
 
 export interface ExtraStopRoute {
   code: string;
@@ -176,6 +184,30 @@ export const OPERATORS: Operator[] = [
     label: "Bali",
     name: "Trans Metro Dewata",
     center: [-8.657325, 115.220325],
+  },
+  {
+    pref: "0",
+    city: "semarang",
+    shortCode: "SM",
+    label: "Semarang",
+    name: "Trans Semarang",
+    center: [-7.0051, 110.4381],
+  },
+  {
+    pref: "60",
+    city: "solo",
+    shortCode: "SLO",
+    label: "Solo",
+    name: "Batik Solo Trans",
+    center: [-7.562046, 110.812096],
+  },
+  {
+    pref: "59",
+    city: "banyumas",
+    shortCode: "BMS",
+    label: "Banyumas",
+    name: "Trans Banyumas",
+    center: [-7.428331, 109.236722],
   },
 ];
 

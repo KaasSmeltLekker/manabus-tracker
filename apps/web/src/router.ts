@@ -2,7 +2,15 @@ import { ref } from "vue";
 import { BASE_PATH } from "./config";
 import { trackingCorridorKey } from "./stores/transitHelpers";
 
-export type CityId = "surabaya" | "yogyakarta" | "bandung" | "jatim" | "bali";
+export type CityId =
+  | "surabaya"
+  | "yogyakarta"
+  | "bandung"
+  | "jatim"
+  | "bali"
+  | "semarang"
+  | "solo"
+  | "banyumas";
 
 export const CITY_PREF: Record<CityId, string> = {
   surabaya: "3501",
@@ -10,6 +18,9 @@ export const CITY_PREF: Record<CityId, string> = {
   bandung: "63",
   jatim: "5",
   bali: "15",
+  semarang: "0",
+  solo: "60",
+  banyumas: "59",
 };
 
 type PageRoute =
@@ -20,7 +31,16 @@ type PageRoute =
   | { name: "corridor"; city: CityId; code: string };
 
 function isCityId(s: string): s is CityId {
-  return s === "surabaya" || s === "yogyakarta" || s === "bandung" || s === "jatim" || s === "bali";
+  return (
+    s === "surabaya" ||
+    s === "yogyakarta" ||
+    s === "bandung" ||
+    s === "jatim" ||
+    s === "bali" ||
+    s === "semarang" ||
+    s === "solo" ||
+    s === "banyumas"
+  );
 }
 
 function normalizeCorridorParam(raw: string, city: CityId): string | null {
@@ -53,19 +73,19 @@ function parsePath(rawPathname: string): PageRoute {
   if (/^\/atmin\/?$/i.test(pathname)) {
     return { name: "admin" };
   }
-  const cityMatch = pathname.match(/^\/(surabaya|yogyakarta|bandung|jatim|bali)\/?$/i);
+  const cityMatch = pathname.match(/^\/(surabaya|yogyakarta|bandung|jatim|bali|semarang|solo|banyumas)\/?$/i);
   if (cityMatch) {
     const city = cityMatch[1].toLowerCase();
     if (isCityId(city)) return { name: "city", city };
   }
 
-  const cityAllMatch = pathname.match(/^\/(surabaya|yogyakarta|bandung|jatim|bali)\/semua\/?$/i);
+  const cityAllMatch = pathname.match(/^\/(surabaya|yogyakarta|bandung|jatim|bali|semarang|solo|banyumas)\/semua\/?$/i);
   if (cityAllMatch) {
     const city = cityAllMatch[1].toLowerCase();
     if (isCityId(city)) return { name: "all", city };
   }
 
-  const cityCorridorMatch = pathname.match(/^\/(surabaya|yogyakarta|bandung|jatim|bali)\/rute\/([^/]+)\/?$/i);
+  const cityCorridorMatch = pathname.match(/^\/(surabaya|yogyakarta|bandung|jatim|bali|semarang|solo|banyumas)\/rute\/([^/]+)\/?$/i);
   if (cityCorridorMatch) {
     const city = cityCorridorMatch[1].toLowerCase();
     if (isCityId(city)) {

@@ -77,9 +77,9 @@ const CITIES: &[CityMeta] = &[
         pref: "0",
         name: "Kota Semarang",
         operator: "Trans Semarang",
-        short_code: "SMG",
+        short_code: "SM",
         center: [-7.038243, 110.395329],
-        aliases: &["semarang", "smg", "0"],
+        aliases: &["semarang", "sm", "smg", "0"],
         source: CitySource::Brt,
     },
     CityMeta {
@@ -227,9 +227,9 @@ const CITIES: &[CityMeta] = &[
         pref: "60",
         name: "Kota Surakarta",
         operator: "Batik Solo Trans",
-        short_code: "SOC",
+        short_code: "SLO",
         center: [-7.562046, 110.812096],
-        aliases: &["solo", "surakarta", "bst", "soc", "60"],
+        aliases: &["solo", "surakarta", "bst", "slo", "soc", "60"],
         source: CitySource::TemanBus { bts_id: "8" },
     },
     CityMeta {
