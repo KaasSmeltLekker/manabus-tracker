@@ -150,8 +150,9 @@ function warmCity(city: CityId) {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
   padding: 28px 18px;
   box-sizing: border-box;
@@ -159,6 +160,7 @@ function warmCity(city: CityId) {
 .home-content {
   width: 100%;
   max-width: 600px;
+  margin: auto 0;
   display: flex;
   flex-direction: column;
   align-items: center;
