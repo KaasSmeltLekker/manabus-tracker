@@ -301,9 +301,20 @@ export function corridorKey(c: Corridor): string {
   return (c.source_kor?.trim() || corridorCode(c)).toUpperCase();
 }
 
-export function corridorBadgeForKey(corridors: Corridor[], rawCode: string): string {
+export function corridorBadgeForKey(
+  corridors: Corridor[],
+  rawCode: string,
+  pref?: string,
+): string {
   const corridor = findCorridorByCode(corridors, rawCode);
-  return corridorBadgeLabel(corridor ? corridorCode(corridor) : rawCode);
+  const resolvedPref =
+    pref ??
+    (corridor?.pref != null
+      ? String(corridor.pref)
+      : corridors[0]?.pref != null
+        ? String(corridors[0].pref)
+        : "3501");
+  return corridorBadgeLabel(corridor ? corridorCode(corridor) : rawCode, resolvedPref);
 }
 
 export function findCorridorByCode(corridors: Corridor[], target: string): Corridor | undefined {
@@ -361,8 +372,9 @@ export function formatStopLabel(text: string): string {
     .replace(/\bTERMINAL\s+MAJALAYA\b/g, "Terminal Majalaya");
 }
 
-export function corridorBadgeLabel(code: string): string {
+export function corridorBadgeLabel(code: string, pref = "3501"): string {
   const norm = code.trim().toUpperCase();
+  if (pref !== "3501") return norm;
   const match = norm.match(/^FD(\d+)$/);
   return match ? match[1] : norm;
 }

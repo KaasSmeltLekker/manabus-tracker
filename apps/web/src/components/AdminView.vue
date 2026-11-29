@@ -2537,7 +2537,7 @@ onMounted(async () => {
                 class="row-badge"
                 :style="{ background: entry.color, color: contrastText(entry.color) }"
               >
-                {{ corridorBadgeLabel(entry.code) }}
+                {{ corridorBadgeLabel(entry.code, selectedPref) }}
               </span>
               <div class="row-info">
                 <div class="row-title-line">
@@ -2622,7 +2622,7 @@ onMounted(async () => {
             @click="selectStopRouteFilter(c.sourceCode)"
           >
             <span class="quick-dot" :style="{ background: c.color }"></span>
-            {{ corridorBadgeLabel(c.code) }}
+            {{ corridorBadgeLabel(c.code, selectedPref) }}
           </button>
         </div>
 
@@ -2636,7 +2636,7 @@ onMounted(async () => {
               v-model="stopSearch"
               type="search"
               class="search-box"
-              :placeholder="selectedStopRoute ? `Cari halte di rute ${corridorBadgeLabel(selectedStopRoute)}` : 'Cari nama halte, ID, atau koridor'"
+              :placeholder="selectedStopRoute ? `Cari halte di rute ${corridorBadgeLabel(selectedStopRoute, selectedPref)}` : 'Cari nama halte, ID, atau koridor'"
             />
             <button
               v-if="stopSearch"
@@ -2696,7 +2696,7 @@ onMounted(async () => {
                         color: contrastText(entry.colors[idx] ?? entry.primaryColor),
                       }"
                     >
-                      {{ corridorBadgeLabel(code) }}
+                      {{ corridorBadgeLabel(code, selectedPref) }}
                     </span>
                     <span class="row-meta">
                       {{ entry.lat.toFixed(5) }}, {{ entry.lng.toFixed(5) }}
@@ -2831,7 +2831,7 @@ onMounted(async () => {
                   color: contrastText(busColorForCode(bus.corridor)),
                 }"
               >
-                {{ corridorBadgeLabel(bus.corridor) }}
+                {{ corridorBadgeLabel(bus.corridor, selectedPref) }}
               </span>
               <div class="row-info">
                 <div class="row-title-line">
@@ -3056,7 +3056,7 @@ onMounted(async () => {
                 color: contrastText(normalizeColor(routeForm.color) ?? '#715d80'),
               }"
             >
-              {{ corridorBadgeLabel(routeForm.kor || "KODE") }}
+              {{ corridorBadgeLabel(routeForm.kor || "KODE", selectedPref) }}
             </span>
           </div>
           <button
@@ -3258,7 +3258,7 @@ onMounted(async () => {
           <div v-if="activeLegContext" class="route-stops-box">
             <div class="route-stops-head">
               <span class="field-label">
-                Halte {{ corridorBadgeLabel(activeLegContext.displayCode) }} ·
+                Halte {{ corridorBadgeLabel(activeLegContext.displayCode, selectedPref) }} ·
                 {{ routeEditDir === "a" ? "A > B" : "B > A" }}
                 ({{ routeStopsModalList.length }})
               </span>
@@ -3463,7 +3463,7 @@ onMounted(async () => {
                 color: contrastText(routeStopsModalEntry.color),
               }"
             >
-              {{ corridorBadgeLabel(routeStopsModalEntry.code) }}
+              {{ corridorBadgeLabel(routeStopsModalEntry.code, selectedPref) }}
             </span>
           </div>
           <button
@@ -3833,7 +3833,7 @@ onMounted(async () => {
                 @click="toggleStopCorridorChip(c.code)"
               >
                 <span class="quick-dot" :style="{ background: c.color }"></span>
-                {{ corridorBadgeLabel(c.code) }}
+                {{ corridorBadgeLabel(c.code, selectedPref) }}
               </button>
             </div>
           </div>
@@ -3961,7 +3961,7 @@ onMounted(async () => {
                 @click="selectBusCorridor(c.code)"
               >
                 <span class="quick-dot" :style="{ background: c.color }"></span>
-                {{ corridorBadgeLabel(c.code) }}
+                {{ corridorBadgeLabel(c.code, selectedPref) }}
               </button>
             </div>
           </div>

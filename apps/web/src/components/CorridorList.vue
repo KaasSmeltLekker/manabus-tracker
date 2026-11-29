@@ -83,7 +83,7 @@ const filteredCorridors = computed(() => {
   if (!normalizeSearchText(query.value)) return visibleCorridors.value;
   return visibleCorridors.value.filter((c) => {
     const code = corridorCode(c);
-    const badge = corridorBadgeLabel(code);
+    const badge = corridorBadgeLabel(code, pref.value);
     const name = corridorDisplayName(c);
     const via = corridorDisplayVia(c) ?? "";
     return matchesSearchQuery(query.value, [name, via, code, badge, c.origin, c.toward]);
@@ -270,7 +270,7 @@ function onSelectStop(stop: BusStop, preferredCode?: string, targetCity?: CityId
                 class="route-block"
                 :style="{ background: swatchColor(c), color: contrastText(swatchColor(c)) }"
               >
-                {{ corridorBadgeLabel(corridorCode(c)) }}
+                {{ corridorBadgeLabel(corridorCode(c), pref) }}
               </span>
               <span class="info">
                 <span class="name">{{ corridorDisplayName(c) }}</span>
@@ -305,7 +305,7 @@ function onSelectStop(stop: BusStop, preferredCode?: string, targetCity?: CityId
                   :style="{ background: b.color, color: contrastText(b.color) }"
                   @click.stop="onSelectStop(s, b.code, b.city)"
                 >
-                  {{ corridorBadgeForKey(corridors, b.code) }}
+                  {{ corridorBadgeForKey(corridors, b.code, pref) }}
                 </button>
               </div>
             </div>

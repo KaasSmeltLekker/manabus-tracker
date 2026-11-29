@@ -36,6 +36,7 @@ const emit = defineEmits<{
 
 const store = useBusStore();
 const {
+  pref,
   corridors,
   stops,
   legStops,
@@ -305,7 +306,7 @@ const otherRoutesByStopId = computed(() => {
           class="route-block"
           :style="{ background: routeColor, color: contrastText(routeColor) }"
         >
-          {{ corridorBadgeLabel(corridor ? corridorCode(corridor) : code) }}
+          {{ corridorBadgeLabel(corridor ? corridorCode(corridor) : code, pref) }}
         </span>
 
         <div class="route-title-card">
@@ -399,14 +400,14 @@ const otherRoutesByStopId = computed(() => {
               :style="{ background: other.color, color: contrastText(other.color) }"
               @click="goCorridor(other.code, other.city)"
             >
-              {{ corridorBadgeForKey(corridors, other.code) }}
+              {{ corridorBadgeForKey(corridors, other.code, pref) }}
             </button>
             <span
               v-else
               class="transfer-block static"
               :style="{ background: other.color, color: contrastText(other.color) }"
             >
-              {{ corridorBadgeForKey(corridors, other.code) }}
+              {{ corridorBadgeForKey(corridors, other.code, pref) }}
             </span>
           </template>
         </div>

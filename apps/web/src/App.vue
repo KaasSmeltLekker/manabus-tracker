@@ -389,7 +389,10 @@ watch(
     if (route.name === "corridor") {
       store.setSelectedCorridor(route.code);
       const found = findCorridorByCode(list, route.code);
-      const label = corridorBadgeLabel(found ? corridorCode(found) : route.code);
+      const label = corridorBadgeLabel(
+        found ? corridorCode(found) : route.code,
+        CITY_PREF[route.city],
+      );
       document.title = found
         ? `${label} ${corridorDisplayName(found)} · ManaBus?`
         : `${label} · ManaBus?`;
@@ -507,7 +510,7 @@ watch(
               color: contrastText(activeCorridorColor),
             }"
           >
-            {{ corridorBadgeLabel(currentRoute.code) }}
+            {{ corridorBadgeLabel(currentRoute.code, pref) }}
           </span>
           <span>Tampilkan rute</span>
         </template>
