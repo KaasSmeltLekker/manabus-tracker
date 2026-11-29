@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { storeToRefs } from "pinia";
-import { type CityId, goAll, goCorridor, goStop } from "../router";
+import { type CityId, goAll, goCorridor } from "../router";
 import {
   compareCorridorCodes,
   contrastText,
@@ -49,22 +49,29 @@ const query = ref("");
 
 const normalizedQuery = computed(() => query.value.trim().toLowerCase());
 
+function normalizeSearchText(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function matchesSearchQuery(search: string, fields: (string | undefined)[]): boolean {
+  const normQ = normalizeSearchText(search);
+  if (!normQ) return true;
+  const tokens = normQ.split(" ");
+  const haystack = normalizeSearchText(fields.filter(Boolean).join(" "));
+  return tokens.every((t) => haystack.includes(t));
+}
+
 const filteredCorridors = computed(() => {
-  const q = normalizedQuery.value;
-  if (!q) return visibleCorridors.value;
+  if (!normalizeSearchText(query.value)) return visibleCorridors.value;
   return visibleCorridors.value.filter((c) => {
     const code = corridorCode(c);
     const badge = corridorBadgeLabel(code);
     const name = corridorDisplayName(c);
     const via = corridorDisplayVia(c) ?? "";
-    return (
-      name.toLowerCase().includes(q) ||
-      via.toLowerCase().includes(q) ||
-      code.toLowerCase().includes(q) ||
-      badge.toLowerCase().includes(q) ||
-      (c.origin ?? "").toLowerCase().includes(q) ||
-      (c.toward ?? "").toLowerCase().includes(q)
-    );
+    return matchesSearchQuery(query.value, [name, via, code, badge, c.origin, c.toward]);
   });
 });
 
@@ -115,11 +122,10 @@ const corridorGroups = computed(() => {
 });
 
 const matchedStops = computed(() => {
-  const q = normalizedQuery.value;
-  if (!q) return [];
+  if (!normalizeSearchText(query.value)) return [];
   const results: BusStop[] = [];
   for (const s of stops.value) {
-    if (s.sh_name.toLowerCase().includes(q)) {
+    if (matchesSearchQuery(query.value, [s.sh_name, ...s.corridors])) {
       results.push(s);
       if (results.length >= 20) break;
     }
@@ -271,7 +277,7 @@ function onSelectStop(stop: BusStop, preferredCode?: string, targetCity?: CityId
               <button
                 type="button"
                 class="stop-match-btn"
-                @click="goStop(s.sh_id)"
+                @click="onSelectStop(s)"
               >
                 <span class="stop-match-name">{{ s.sh_name }}</span>
               </button>

@@ -373,6 +373,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/admin/corridors/order", post(admin_set_corridor_order))
         .route("/api/admin/corridors/groups", post(admin_set_corridor_groups))
         .route("/api/admin/corridors/stop-order", post(admin_set_leg_stop_order))
+        .route("/api/admin/corridors/termini", post(admin_set_corridor_termini))
         .route("/api/admin/corridors/:pref/:code", delete(admin_remove_corridor))
         .route("/api/admin/corridors/:pref/:code/restore", post(admin_restore_corridor))
         .route("/api/admin/stops", post(admin_upsert_stop))
@@ -1460,6 +1461,48 @@ async fn admin_set_leg_stop_order(
     match state
         .admin_store
         .set_leg_stop_order(&pref, &payload.code, &payload.dir, payload.stop_ids)
+        .await
+    {
+        Ok(overrides) => {
+            invalidate_city_cache(&state, &pref).await;
+            no_store_json(
+                StatusCode::OK,
+                serde_json::json!({ "ok": true, "overrides": overrides }),
+            )
+        }
+        Err(e) => no_store_json(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": e.to_string() }),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct CorridorTerminiPayload {
+    pref: Option<String>,
+    code: String,
+    stop_ids: Option<Vec<String>>,
+    reset: Option<bool>,
+}
+
+async fn admin_set_corridor_termini(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(payload): Json<CorridorTerminiPayload>,
+) -> Response {
+    if let Some(resp) = require_admin(&state, &headers, Some(addr.ip())) {
+        return resp;
+    }
+    let pref = resolve_pref(payload.pref.as_deref(), &state.default_pref).to_string();
+    let target = if payload.reset.unwrap_or(false) {
+        None
+    } else {
+        payload.stop_ids
+    };
+    match state
+        .admin_store
+        .set_corridor_termini(&pref, &payload.code, target)
         .await
     {
         Ok(overrides) => {

@@ -58,6 +58,7 @@ export interface Corridor {
   custom?: boolean;
   points_a?: string | null;
   points_b?: string | null;
+  termini?: string[];
 }
 
 export interface CorridorLine {

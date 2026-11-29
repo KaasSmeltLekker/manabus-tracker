@@ -3,7 +3,7 @@ import { computed, defineAsyncComponent, onMounted, onBeforeUnmount, ref, watch 
 import { storeToRefs } from "pinia";
 import { apiUrl } from "./config";
 import { prefetchMapStyle } from "./mapStyle";
-import { CITY_PREF, currentRoute, goCorridor, goStop } from "./router";
+import { CITY_PREF, currentRoute, goCorridor } from "./router";
 import {
   contrastText,
   corridorBadgeLabel,
@@ -20,17 +20,14 @@ import CorridorList from "./components/CorridorList.vue";
 
 const loadMapView = () => import("./components/MapView.vue");
 const loadRoutePanel = () => import("./components/RoutePanel.vue");
-const loadStopArrivalPanel = () => import("./components/StopArrivalPanel.vue");
 const MapView = defineAsyncComponent(loadMapView);
 const RoutePanel = defineAsyncComponent(loadRoutePanel);
-const StopArrivalPanel = defineAsyncComponent(loadStopArrivalPanel);
 const AdminView = defineAsyncComponent(() => import("./components/AdminView.vue"));
 
 const store = useBusStore();
 const {
   corridors,
   stops,
-  selectedStop,
   corridorColors,
   cityPopup,
   siteConfigPref,
@@ -222,18 +219,8 @@ function onSelectSearchStop(payload: { code: string; stopId: string }) {
   goCorridor(payload.code);
 }
 
-function onOpenStopArrival(stopId: string) {
-  goStop(stopId);
-}
-
-const mapMode = computed<"all" | "single" | "stop">(() => {
-  if (currentRoute.value.name === "corridor") return "single";
-  if (currentRoute.value.name === "stop") return "stop";
-  return "all";
-});
-
-const activeStopId = computed(() =>
-  currentRoute.value.name === "stop" ? currentRoute.value.stopId : null,
+const mapMode = computed<"all" | "single">(() =>
+  currentRoute.value.name === "corridor" ? "single" : "all",
 );
 
 let prefetchIdleId: number | null = null;
@@ -267,7 +254,6 @@ onMounted(() => {
       prefetchIdleId = null;
       prefetchTimerId = null;
       void loadRoutePanel();
-      void loadStopArrivalPanel();
       if (isDesktop.value) {
         void loadMapView();
         prefetchMapStyle();
@@ -384,7 +370,6 @@ watch(
   [currentRoute, corridors, stops],
   ([route, list]) => {
     if (route.name === "home" || route.name === "admin") {
-      store.setSelectedStop(null);
       store.setSelectedCorridor(null);
       document.title =
         route.name === "admin"
@@ -395,18 +380,7 @@ watch(
 
     store.loadCity(CITY_PREF[route.city]);
 
-    if (route.name === "stop") {
-      store.setSelectedCorridor(null);
-      store.setSelectedStop(route.stopId);
-      const stop = store.selectedStop;
-      if (stop) {
-        store.ensureStopLegs(stop);
-        document.title = `${stop.sh_name} · ManaBus?`;
-      } else {
-        document.title = "Kedatangan Halte · ManaBus?";
-      }
-    } else if (route.name === "corridor") {
-      store.setSelectedStop(null);
+    if (route.name === "corridor") {
       store.setSelectedCorridor(route.code);
       const found = findCorridorByCode(list, route.code);
       const label = corridorBadgeLabel(found ? corridorCode(found) : route.code);
@@ -414,11 +388,9 @@ watch(
         ? `${label} ${corridorDisplayName(found)} · ManaBus?`
         : `${label} · ManaBus?`;
     } else if (route.name === "city") {
-      store.setSelectedStop(null);
       store.setSelectedCorridor(null);
       document.title = `${store.operator.label} · ManaBus?`;
     } else if (route.name === "all") {
-      store.setSelectedStop(null);
       store.setSelectedCorridor(null);
       document.title = `Semua Rute ${store.operator.label} · ManaBus?`;
     }
@@ -443,8 +415,6 @@ watch(
         :mode="mapMode"
         :focus-bus="focusBus"
         :focus-stop="focusStop"
-        :active-stop-id="activeStopId"
-        @open-stop-arrival="onOpenStopArrival"
       />
     </div>
     <aside class="sidebar">
@@ -453,15 +423,8 @@ watch(
         Koneksi terputus — menghubungkan ulang…
       </div>
       <div class="sidebar-body">
-        <StopArrivalPanel
-          v-if="currentRoute.name === 'stop'"
-          :stop-id="currentRoute.stopId"
-          :active-bus-id="activeBusId"
-          @focus-bus="onFocusBus"
-          @recenter-stop="onFocusStop"
-        />
         <RoutePanel
-          v-else-if="currentRoute.name === 'corridor'"
+          v-if="currentRoute.name === 'corridor'"
           :code="currentRoute.code"
           :active-bus-id="activeBusId"
           @focus-bus="onFocusBus"
@@ -488,9 +451,7 @@ watch(
           :mode="mapMode"
           :focus-bus="focusBus"
           :focus-stop="focusStop"
-          :active-stop-id="activeStopId"
           :bottom-inset="mobileBottomInset"
-          @open-stop-arrival="onOpenStopArrival"
         />
       </div>
       <section
@@ -513,15 +474,8 @@ watch(
           <span class="sheet-handle" aria-hidden="true"></span>
         </button>
         <div class="sheet-body">
-          <StopArrivalPanel
-            v-if="currentRoute.name === 'stop'"
-            :stop-id="currentRoute.stopId"
-            :active-bus-id="activeBusId"
-            @focus-bus="onFocusBus"
-            @recenter-stop="onFocusStop"
-          />
           <RoutePanel
-            v-else-if="currentRoute.name === 'corridor'"
+            v-if="currentRoute.name === 'corridor'"
             :code="currentRoute.code"
             :active-bus-id="activeBusId"
             @focus-bus="onFocusBus"
@@ -534,7 +488,7 @@ watch(
         v-if="sheetCollapsed"
         type="button"
         class="sheet-restore-btn"
-        :aria-label="currentRoute.name === 'corridor' ? 'Tampilkan info rute' : currentRoute.name === 'stop' ? 'Tampilkan kedatangan halte' : 'Tampilkan daftar rute'"
+        :aria-label="currentRoute.name === 'corridor' ? 'Tampilkan info rute' : 'Tampilkan daftar rute'"
         @pointerdown="onRestorePointerDown"
         @pointerup="onRestorePointerUp"
         @click="onRestoreClick"
@@ -550,13 +504,6 @@ watch(
             {{ corridorBadgeLabel(currentRoute.code) }}
           </span>
           <span>Tampilkan rute</span>
-        </template>
-        <template v-else-if="currentRoute.name === 'stop'">
-          <svg class="restore-pin" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M12 21s-6-5.33-6-10a6 6 0 1 1 12 0c0 4.67-6 10-6 10z" />
-            <circle cx="12" cy="11" r="2.2" />
-          </svg>
-          <span class="restore-stop-name">{{ selectedStop?.sh_name ?? "Kedatangan halte" }}</span>
         </template>
         <span v-else>Daftar rute</span>
         <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1021,16 +968,6 @@ button {
   font-weight: 700;
   line-height: 1;
 }
-.restore-pin {
-  color: var(--active-ring-border);
-  flex-shrink: 0;
-}
-.restore-stop-name {
-  max-width: 65vw;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .leaflet-container {
   background: var(--bg-map);
   font-family: var(--font-ui) !important;
@@ -1164,52 +1101,6 @@ button {
 }
 .stop-popup-badge-btn:active {
   transform: scale(0.95);
-}
-.stop-popup-btn {
-  margin-top: 10px;
-  width: 100%;
-  appearance: none;
-  border: none;
-  border-radius: 10px;
-  background: var(--city-accent);
-  color: var(--city-accent-fg);
-  font-family: inherit;
-  font-size: 0.82rem;
-  font-weight: 700;
-  padding: 8px 12px;
-  cursor: pointer;
-  transition: background-color 140ms ease;
-}
-.stop-popup-btn:hover {
-  background: var(--city-accent-hover);
-}
-.active-stop-icon {
-  background: transparent;
-  border: none;
-  pointer-events: none;
-}
-.active-stop-ring {
-  width: 28px;
-  height: 28px;
-  box-sizing: border-box;
-  border-radius: 50%;
-  border: 2.5px solid var(--active-ring-border);
-  background: var(--active-ring-bg);
-  animation: active-stop-pulse 1.8s ease-out infinite;
-}
-@keyframes active-stop-pulse {
-  0% {
-    transform: scale(0.75);
-    opacity: 0.95;
-  }
-  70% {
-    transform: scale(1.2);
-    opacity: 0.25;
-  }
-  100% {
-    transform: scale(1.25);
-    opacity: 0;
-  }
 }
 
 @media (max-width: 768px) {

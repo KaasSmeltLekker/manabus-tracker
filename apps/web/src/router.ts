@@ -17,8 +17,7 @@ type PageRoute =
   | { name: "admin" }
   | { name: "city"; city: CityId }
   | { name: "all"; city: CityId }
-  | { name: "corridor"; city: CityId; code: string }
-  | { name: "stop"; city: CityId; stopId: string };
+  | { name: "corridor"; city: CityId; code: string };
 
 function isCityId(s: string): s is CityId {
   return s === "surabaya" || s === "yogyakarta" || s === "bandung" || s === "jatim" || s === "bali";
@@ -29,15 +28,6 @@ function normalizeCorridorParam(raw: string, city: CityId): string | null {
     const decoded = decodeURIComponent(raw).trim().toUpperCase();
     if (!decoded) return null;
     return trackingCorridorKey(decoded, CITY_PREF[city]);
-  } catch {
-    return null;
-  }
-}
-
-function decodeStopParam(raw: string): string | null {
-  try {
-    const decoded = decodeURIComponent(raw).trim();
-    return decoded || null;
   } catch {
     return null;
   }
@@ -75,14 +65,6 @@ function parsePath(rawPathname: string): PageRoute {
     if (isCityId(city)) return { name: "all", city };
   }
 
-  const cityStopMatch = pathname.match(/^\/(surabaya|yogyakarta|bandung|jatim|bali)\/halte\/([^/]+)\/?$/i);
-  if (cityStopMatch) {
-    const city = cityStopMatch[1].toLowerCase();
-    const stopId = decodeStopParam(cityStopMatch[2]);
-    if (isCityId(city) && stopId) return { name: "stop", city, stopId };
-    return { name: "home" };
-  }
-
   const cityCorridorMatch = pathname.match(/^\/(surabaya|yogyakarta|bandung|jatim|bali)\/rute\/([^/]+)\/?$/i);
   if (cityCorridorMatch) {
     const city = cityCorridorMatch[1].toLowerCase();
@@ -96,11 +78,6 @@ function parsePath(rawPathname: string): PageRoute {
   if (pathname === "/semua" || pathname === "/semua/") {
     return { name: "all", city: "surabaya" };
   }
-  const stopMatch = pathname.match(/^\/halte\/([^/]+)\/?$/i);
-  if (stopMatch) {
-    const stopId = decodeStopParam(stopMatch[1]);
-    return stopId ? { name: "stop", city: "surabaya", stopId } : { name: "home" };
-  }
   const match = pathname.match(/^\/rute\/([^/]+)\/?$/i);
   if (match) {
     const code = normalizeCorridorParam(match[1], "surabaya");
@@ -112,10 +89,6 @@ function parsePath(rawPathname: string): PageRoute {
 export const currentRoute = ref<PageRoute>(parsePath(window.location.pathname));
 
 let internalDepth = 0;
-let lastNonStopPath =
-  currentRoute.value.name === "stop"
-    ? `/${currentRoute.value.city}`
-    : stripBase(window.location.pathname);
 const crossCityReturns: { toPath: string; fromPath: string }[] = [];
 
 export function activeCity(): CityId {
@@ -124,9 +97,6 @@ export function activeCity(): CityId {
 }
 
 function navigate(path: string, options?: { replace?: boolean }) {
-  if (currentRoute.value.name !== "stop") {
-    lastNonStopPath = stripBase(window.location.pathname);
-  }
   const target = withBase(path);
   if (window.location.pathname !== target) {
     if (options?.replace) {
@@ -137,9 +107,6 @@ function navigate(path: string, options?: { replace?: boolean }) {
     }
   }
   currentRoute.value = parsePath(window.location.pathname);
-  if (currentRoute.value.name !== "stop") {
-    lastNonStopPath = stripBase(window.location.pathname);
-  }
 }
 
 export function goHome() {
@@ -187,26 +154,6 @@ export function goBackFromCorridor() {
   goCity(activeCity());
 }
 
-export function goStop(stopId: string, city?: CityId) {
-  const trimmed = stopId.trim();
-  if (!trimmed) return;
-  const targetCity = city ?? activeCity();
-  const isReplacing = currentRoute.value.name === "stop";
-  navigate(`/${targetCity}/halte/${encodeURIComponent(trimmed)}`, {
-    replace: isReplacing,
-  });
-}
-
-export function goBackOrHome() {
-  if (internalDepth > 0) {
-    window.history.back();
-  } else if (lastNonStopPath && lastNonStopPath !== stripBase(window.location.pathname)) {
-    navigate(lastNonStopPath);
-  } else {
-    goCity(activeCity());
-  }
-}
-
 window.addEventListener("popstate", (e: PopStateEvent) => {
   const stateDepth = (e.state as { depth?: unknown } | null)?.depth;
   internalDepth = typeof stateDepth === "number" ? stateDepth : 0;
@@ -217,9 +164,6 @@ window.addEventListener("popstate", (e: PopStateEvent) => {
     crossCityReturns[crossCityReturns.length - 1].toPath !== curPath
   ) {
     crossCityReturns.pop();
-  }
-  if (currentRoute.value.name !== "stop") {
-    lastNonStopPath = curPath;
   }
 });
 

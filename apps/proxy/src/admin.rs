@@ -41,6 +41,7 @@ pub struct CityOverrides {
     pub corridor_order: Vec<String>,
     pub corridor_groups: Vec<String>,
     pub leg_stop_orders: HashMap<String, Vec<String>>,
+    pub corridor_termini: HashMap<String, Vec<String>>,
     pub bold_stops: Vec<String>,
     pub added_stops: Vec<CustomStop>,
     pub removed_stops: Vec<String>,
@@ -507,6 +508,39 @@ impl AdminStore {
         Ok(updated)
     }
 
+    pub async fn set_corridor_termini(
+        &self,
+        pref: &str,
+        code: &str,
+        stop_ids: Option<Vec<String>>,
+    ) -> anyhow::Result<CityOverrides> {
+        let code_key = norm_code(code);
+        if code_key.is_empty() {
+            anyhow::bail!("valid corridor code is required");
+        }
+        let mut guard = self.data.write().await;
+        let city = guard.cities.entry(pref.to_string()).or_default();
+        match stop_ids {
+            None => {
+                city.corridor_termini.remove(&code_key);
+            }
+            Some(ids) => {
+                let mut seen = HashSet::new();
+                let mut cleaned = Vec::with_capacity(ids.len());
+                for raw in ids {
+                    let s = raw.trim().to_string();
+                    if !s.is_empty() && seen.insert(s.clone()) {
+                        cleaned.push(s);
+                    }
+                }
+                city.corridor_termini.insert(code_key, cleaned);
+            }
+        }
+        let updated = city.clone();
+        self.persist(&guard).await?;
+        Ok(updated)
+    }
+
     pub async fn set_stop_bold(
         &self,
         pref: &str,
@@ -793,6 +827,7 @@ impl AdminStore {
                 city.corridor_order.clear();
                 city.corridor_groups.clear();
                 city.leg_stop_orders.clear();
+                city.corridor_termini.clear();
             }
             "stops" => {
                 city.added_stops.clear();
@@ -809,6 +844,7 @@ impl AdminStore {
                 city.corridor_order.clear();
                 city.corridor_groups.clear();
                 city.leg_stop_orders.clear();
+                city.corridor_termini.clear();
                 city.added_stops.clear();
                 city.removed_stops.clear();
                 city.bold_stops.clear();
@@ -1261,6 +1297,23 @@ pub fn apply_corridor_overrides(payload: &mut Value, data: &AdminData, pref: &st
                 .unwrap_or(usize::MAX)
         });
     }
+    if !city.corridor_termini.is_empty() {
+        for row in arr.iter_mut() {
+            let src = corridor_row_source_code(row);
+            let rc = corridor_row_code(row);
+            if let (Some(ids), Some(obj)) = (
+                city.corridor_termini
+                    .get(&src)
+                    .or_else(|| city.corridor_termini.get(&rc)),
+                row.as_object_mut(),
+            ) {
+                obj.insert(
+                    "termini".into(),
+                    Value::Array(ids.iter().cloned().map(Value::String).collect()),
+                );
+            }
+        }
+    }
     if !city.corridor_groups.is_empty() {
         if let Some(root) = payload.as_object_mut() {
             root.insert(
@@ -1536,6 +1589,7 @@ mod tests {
                 corridor_order: vec!["K1".into(), "S1".into()],
                 corridor_groups: vec![],
                 leg_stop_orders: HashMap::new(),
+                corridor_termini: HashMap::new(),
                 bold_stops: vec![],
                 added_stops: vec![],
                 removed_stops: vec![],
@@ -1777,6 +1831,7 @@ mod tests {
                 corridor_order: vec![],
                 corridor_groups: vec![],
                 leg_stop_orders: HashMap::new(),
+                corridor_termini: HashMap::new(),
                 bold_stops: vec![],
                 added_stops: vec![CustomStop {
                     sh_id: "custom-1".into(),
@@ -2379,6 +2434,55 @@ mod tests {
         assert_ne!(ov2.added_stops[0].sh_id, ov2.added_stops[1].sh_id);
         assert_eq!(ov2.added_stops[0].sh_name, "Halte Kembar");
         assert_eq!(ov2.added_stops[1].sh_name, "Halte Kembar");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn corridor_termini_override_set_empty_and_reset() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("manabus-termini-{nanos}.json"));
+        let store = AdminStore::load(path.clone()).await;
+
+        let ov = store
+            .set_corridor_termini(
+                "63",
+                "K2",
+                Some(vec!["001".into(), " 002 ".into(), "001".into()]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ov.corridor_termini.get("K2").cloned().unwrap(), vec!["001", "002"]);
+
+        let mut payload = json!({
+            "data": [{ "id": "1", "kor": "K2", "route_name": "KBP - Alun-Alun" }]
+        });
+        let data = AdminData {
+            cities: HashMap::from([("63".into(), ov)]),
+            menu_links: vec![],
+        };
+        apply_corridor_overrides(&mut payload, &data, "63");
+        assert_eq!(payload["data"][0]["termini"], json!(["001", "002"]));
+
+        let ov_empty = store
+            .set_corridor_termini("63", "K2", Some(vec![]))
+            .await
+            .unwrap();
+        let mut payload_empty = json!({
+            "data": [{ "id": "1", "kor": "K2", "route_name": "KBP - Alun-Alun" }]
+        });
+        let data_empty = AdminData {
+            cities: HashMap::from([("63".into(), ov_empty)]),
+            menu_links: vec![],
+        };
+        apply_corridor_overrides(&mut payload_empty, &data_empty, "63");
+        assert_eq!(payload_empty["data"][0]["termini"], json!([]));
+
+        let ov_reset = store.set_corridor_termini("63", "K2", None).await.unwrap();
+        assert!(!ov_reset.corridor_termini.contains_key("K2"));
 
         let _ = std::fs::remove_file(&path);
     }

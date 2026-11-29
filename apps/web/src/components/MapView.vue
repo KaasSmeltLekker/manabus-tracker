@@ -30,15 +30,10 @@ if (import.meta.env.PROD) {
 }
 
 const props = defineProps<{
-  mode: "all" | "single" | "stop";
+  mode: "all" | "single";
   focusBus: { id: string; seq: number } | null;
   focusStop: { id: string; seq: number } | null;
-  activeStopId?: string | null;
   bottomInset?: number;
-}>();
-
-const emit = defineEmits<{
-  openStopArrival: [stopId: string];
 }>();
 
 const store = useBusStore();
@@ -49,8 +44,6 @@ const {
   visibleStops,
   visibleCorridorLines,
   selectedCorridor,
-  selectedStopId,
-  selectedStop,
   stops,
   operator,
   corridorColors,
@@ -100,12 +93,10 @@ let glLayer: ReturnType<typeof maplibreGL> | undefined;
 let routeRenderer: L.Canvas | undefined;
 let routeCasingLayer: L.LayerGroup | undefined;
 let routeLayer: L.LayerGroup | undefined;
-let activeStopLayer: L.LayerGroup | undefined;
 let stopRenderer: L.Canvas | undefined;
 let stopLayer: L.LayerGroup | undefined;
 let userLayer: L.LayerGroup | undefined;
 let fittedCode: string | null = null;
-let fittedStopId: string | null = null;
 let pendingFocusStopId: string | null = null;
 let disposed = false;
 let hoverCloseTimer: ReturnType<typeof setTimeout> | null = null;
@@ -244,17 +235,6 @@ function buildStopPopup(stop: BusStop, colorMap: Record<string, string>): HTMLEl
     wrap.appendChild(row);
   }
 
-  const btn = document.createElement("button");
-  btn.type = "button";
-  btn.className = "stop-popup-btn";
-  btn.textContent = "Lihat kedatangan";
-  btn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    map?.closePopup();
-    emit("openStopArrival", stop.sh_id);
-  });
-  wrap.appendChild(btn);
-
   return wrap;
 }
 
@@ -277,30 +257,8 @@ function setViewWithInset(latlng: L.LatLngExpression, zoom: number) {
   }
 }
 
-function fitActiveStop() {
-  if (!map || props.mode !== "stop" || !props.activeStopId) return;
-  if (fittedStopId === props.activeStopId) return;
-  const marker = stopMarkers.get(props.activeStopId);
-  if (marker) {
-    setViewWithInset(marker.getLatLng(), Math.max(map.getZoom(), 15));
-    fittedStopId = props.activeStopId;
-    return;
-  }
-  const sel = selectedStop.value;
-  if (sel && sel.sh_id === props.activeStopId) {
-    setViewWithInset([sel.lat, sel.lng], Math.max(map.getZoom(), 15));
-    fittedStopId = props.activeStopId;
-  }
-}
-
 function fitSelectedRoute() {
   if (!map) return;
-  if (props.mode === "stop") {
-    fittedCode = null;
-    fitActiveStop();
-    return;
-  }
-  fittedStopId = null;
   if (props.mode !== "single") {
     if (fittedCode !== null) {
       fittedCode = null;
@@ -413,98 +371,17 @@ function syncRoutes() {
   }
 }
 
-let styledActiveStopId: string | null = null;
-
 function stopStyleFor(
-  isActive: boolean,
   filtered: boolean,
   touch: boolean,
   color: string,
 ) {
   return {
-    radius: isActive
-      ? touch
-        ? 7.5
-        : 6.5
-      : filtered
-        ? touch
-          ? 6
-          : 5
-        : touch
-          ? 4.5
-          : 3.5,
+    radius: filtered ? (touch ? 6 : 5) : touch ? 4.5 : 3.5,
     color,
-    weight: isActive ? 3 : filtered ? 2 : 1.5,
-    opacity: isActive ? 1 : filtered ? 0.95 : 0.85,
+    weight: filtered ? 2 : 1.5,
+    opacity: filtered ? 0.95 : 0.85,
   };
-}
-
-function updateActiveStopMarkerStyle() {
-  if (!map || !stopLayer) return;
-  const nextId = props.activeStopId ?? null;
-  if (styledActiveStopId === nextId) return;
-  const filtered = selectedCorridor.value !== null || props.mode === "stop";
-  const touch =
-    typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
-  const sel = selectedCorridor.value;
-  const activeColor = sel ? (lookupCorridorValue(corridorColors.value, sel) ?? null) : null;
-  if (styledActiveStopId) {
-    const prevMarker = stopMarkers.get(styledActiveStopId);
-    const prevStop = visibleStops.value.find((s) => s.sh_id === styledActiveStopId);
-    if (prevMarker && prevStop) {
-      const stroke = props.mode === "all" ? "#111111" : (activeColor ?? prevStop.color);
-      const style = stopStyleFor(false, filtered, touch, stroke);
-      prevMarker.setRadius(style.radius);
-      prevMarker.setStyle({
-        color: style.color,
-        weight: style.weight,
-        opacity: style.opacity,
-      });
-    }
-  }
-  styledActiveStopId = nextId;
-  if (nextId) {
-    const nextMarker = stopMarkers.get(nextId);
-    const nextStop = visibleStops.value.find((s) => s.sh_id === nextId);
-    if (nextMarker && nextStop) {
-      const stroke = props.mode === "all" ? "#111111" : (activeColor ?? nextStop.color);
-      const style = stopStyleFor(true, filtered, touch, stroke);
-      nextMarker.setRadius(style.radius);
-      nextMarker.setStyle({
-        color: style.color,
-        weight: style.weight,
-        opacity: style.opacity,
-      });
-    }
-  }
-}
-
-function syncActiveStopRing() {
-  if (!map || !activeStopLayer) return;
-  activeStopLayer.clearLayers();
-  const id = props.activeStopId;
-  if (!id) return;
-  let latlng: L.LatLngExpression | null = null;
-  const marker = stopMarkers.get(id);
-  if (marker) {
-    latlng = marker.getLatLng();
-  } else if (selectedStop.value && selectedStop.value.sh_id === id) {
-    latlng = [selectedStop.value.lat, selectedStop.value.lng];
-  } else {
-    const found = stops.value.find((s) => s.sh_id === id);
-    if (found) latlng = [found.lat, found.lng];
-  }
-  if (!latlng) return;
-  L.marker(latlng, {
-    icon: L.divIcon({
-      className: "active-stop-icon",
-      iconSize: [28, 28],
-      iconAnchor: [14, 14],
-      html: '<div class="active-stop-ring"></div>',
-    }),
-    interactive: false,
-    zIndexOffset: 600,
-  }).addTo(activeStopLayer);
 }
 
 function syncStops() {
@@ -514,8 +391,7 @@ function syncStops() {
   pinnedPopupMarker = null;
   stopLayer.clearLayers();
   stopMarkers.clear();
-  styledActiveStopId = props.activeStopId ?? null;
-  const filtered = selectedCorridor.value !== null || props.mode === "stop";
+  const filtered = selectedCorridor.value !== null;
   const sel = selectedCorridor.value;
   const activeColor = sel ? (lookupCorridorValue(corridorColors.value, sel) ?? null) : null;
   const touch =
@@ -523,9 +399,8 @@ function syncStops() {
 
   for (const stop of visibleStops.value) {
     if (stopMarkers.has(stop.sh_id)) continue;
-    const isActive = props.activeStopId === stop.sh_id;
     const stroke = props.mode === "all" ? "#111111" : (activeColor ?? stop.color);
-    const style = stopStyleFor(isActive, filtered, touch, stroke);
+    const style = stopStyleFor(filtered, touch, stroke);
     const marker = L.circleMarker([stop.lat, stop.lng], {
       pane: "stopsPane",
       renderer: stopRenderer,
@@ -594,18 +469,14 @@ function syncStops() {
     stopMarkers.set(stop.sh_id, marker);
   }
 
-  syncActiveStopRing();
-
   if (pendingFocusStopId) {
     const target = stopMarkers.get(pendingFocusStopId);
     if (target) {
       setViewWithInset(target.getLatLng(), Math.max(map.getZoom(), 15));
-      if (!(props.mode === "stop" && pendingFocusStopId === props.activeStopId)) {
-        cancelPopupClose();
-        pinnedPopupMarker = target;
-        hoveredPopupMarker = target;
-        target.openPopup();
-      }
+      cancelPopupClose();
+      pinnedPopupMarker = target;
+      hoveredPopupMarker = target;
+      target.openPopup();
       pendingFocusStopId = null;
     }
   }
@@ -733,7 +604,6 @@ onMounted(() => {
   routeRenderer = L.canvas({ pane: "routesPane", padding: 0.5 }).addTo(map);
   routeCasingLayer = L.layerGroup().addTo(map);
   routeLayer = L.layerGroup().addTo(map);
-  activeStopLayer = L.layerGroup().addTo(map);
   stopRenderer = L.canvas({
     pane: "stopsPane",
     padding: 0.5,
@@ -747,7 +617,6 @@ onMounted(() => {
   syncMarkers();
   syncUserLocation();
   fitSelectedRoute();
-  fitActiveStop();
   syncZoomState();
 
   resizeObserver = new ResizeObserver(() => {
@@ -785,7 +654,6 @@ onBeforeUnmount(() => {
     cancelAnimationFrame(markerRafId);
     markerRafId = null;
   }
-  styledActiveStopId = null;
   pendingFocusStopId = null;
   cancelPopupClose();
   hoveredPopupMarker = null;
@@ -797,12 +665,10 @@ onBeforeUnmount(() => {
   stopMarkers.clear();
   userLayer?.clearLayers();
   stopLayer?.clearLayers();
-  activeStopLayer?.clearLayers();
   routeLayer?.clearLayers();
   routeCasingLayer?.clearLayers();
   userLayer = undefined;
   stopLayer = undefined;
-  activeStopLayer = undefined;
   stopRenderer = undefined;
   routeLayer = undefined;
   routeCasingLayer = undefined;
@@ -821,7 +687,6 @@ watch(theme, (next) => {
 
 watch(operator, (op) => {
   fittedCode = null;
-  fittedStopId = null;
   pendingFocusStopId = null;
   if (map) setViewWithInset(op.center, 12);
 });
@@ -835,15 +700,7 @@ watch(
   syncStops,
 );
 watch(
-  [() => props.activeStopId, () => props.mode, visibleStops, selectedStop],
-  () => {
-    updateActiveStopMarkerStyle();
-    syncActiveStopRing();
-    fitActiveStop();
-  },
-);
-watch(
-  [busesVersion, selectedCorridor, selectedStopId, corridorColors, corridors],
+  [busesVersion, selectedCorridor, corridorColors, corridors],
   scheduleSyncMarkers,
 );
 watch(userLocation, syncUserLocation, { deep: true });
@@ -876,12 +733,10 @@ watch(
     }
     pendingFocusStopId = null;
     setViewWithInset(marker.getLatLng(), Math.max(map.getZoom(), 15));
-    if (!(props.mode === "stop" && focus.id === props.activeStopId)) {
-      cancelPopupClose();
-      pinnedPopupMarker = marker;
-      hoveredPopupMarker = marker;
-      marker.openPopup();
-    }
+    cancelPopupClose();
+    pinnedPopupMarker = marker;
+    hoveredPopupMarker = marker;
+    marker.openPopup();
   },
 );
 </script>

@@ -105,6 +105,10 @@ const terminusStopIds = computed(() => {
 });
 
 function isTerminus(stop: BusStop, idx: number): boolean {
+  const custom = corridor.value?.termini;
+  if (Array.isArray(custom)) {
+    return custom.includes(stop.sh_id);
+  }
   return (
     idx === 0 ||
     idx === visibleStops.value.length - 1 ||

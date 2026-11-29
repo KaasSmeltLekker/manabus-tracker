@@ -38,7 +38,6 @@ import {
 } from "./transitHelpers";
 import {
   corridorLegPoints,
-  computeStopArrivals,
   resolveStopDirectionForCorridor,
   stopServingCorridors,
 } from "./arrivals";
@@ -70,7 +69,7 @@ export {
   sameCorridorCode,
   trackingCorridorKey,
 } from "./transitHelpers";
-export { computeStopArrivals, stopServingCorridors } from "./arrivals";
+export { stopServingCorridors } from "./arrivals";
 
 const HALTE_PASAR_ATOM_2_FD10: BusStop = {
   sh_id: "0040338",
@@ -676,20 +675,6 @@ function writeStoredCity(
   }
 }
 
-function buildCodeSets(list: string[]): { codes: Set<string>; compact: Set<string> } {
-  return {
-    codes: new Set(list),
-    compact: new Set(list.map(compactCode)),
-  };
-}
-
-function inCodeSets(
-  code: string,
-  sets: { codes: Set<string>; compact: Set<string> },
-): boolean {
-  return sets.codes.has(code) || sets.compact.has(compactCode(code));
-}
-
 function sameStopIdentity(a: BusStop, b: BusStop): boolean {
   if (a.sh_id === b.sh_id) return true;
   if (a.sh_id.startsWith("custom-") || b.sh_id.startsWith("custom-")) return false;
@@ -763,7 +748,6 @@ export const useBusStore = defineStore("buses", {
     loadingCorridors: false,
     loadedPref: null as string | null,
     selectedCorridor: null as string | null,
-    selectedStopId: null as string | null,
     trackingLocation: false,
     refreshingLocation: false,
     userLocation: null as UserLocation | null,
@@ -785,31 +769,6 @@ export const useBusStore = defineStore("buses", {
     liveCount: (s) => Object.values(s.buses).filter((b) => !b.stale).length,
     staleCount: (s) => Object.values(s.buses).filter((b) => b.stale).length,
     totalCount: (s) => Object.keys(s.buses).length,
-    selectedStop: (s): BusStop | null => {
-      const id = s.selectedStopId;
-      if (!id) return null;
-      const fromAll = s.stops.find((st) => st.sh_id === id);
-      if (fromAll) return fromAll;
-      for (const list of Object.values(s.legStops)) {
-        const hit = list.find((st) => st.sh_id === id);
-        if (hit) return hit;
-      }
-      return null;
-    },
-    selectedStopCorridorCodes(): string[] {
-      const stop = this.selectedStop;
-      if (!stop) return [];
-      return stopServingCorridors(stop, this.stops, this.corridorColors, this.pref)
-        .filter((b) => b.trackable)
-        .map((b) => b.code);
-    },
-    isSelectedStopLoading(): boolean {
-      const codes = this.selectedStopCorridorCodes;
-      if (codes.length === 0) return false;
-      return codes.some(
-        (code) => this.loadingLegs[`${code}|a`] || this.loadingLegs[`${code}|b`],
-      );
-    },
     visibleCorridors: (s): Corridor[] =>
       s.corridors
         .filter((c) => !isMergedCorridorCode(corridorCode(c), s.pref))
@@ -876,19 +835,6 @@ export const useBusStore = defineStore("buses", {
     },
     visibleBuses(s): Record<string, Bus> {
       if (!s.selectedCorridor) {
-        if (s.selectedStopId && this.selectedStopCorridorCodes.length > 0) {
-          const sets = buildCodeSets(this.selectedStopCorridorCodes);
-          const filtered: Record<string, Bus> = {};
-          for (const [id, b] of Object.entries(s.buses)) {
-            const rawCode = b.corridor?.trim().toUpperCase();
-            const tracked = rawCode ? trackingCorridorKey(rawCode, s.pref) : undefined;
-            const code = tracked ? resolveCorridorAlias(s.corridors, tracked) : undefined;
-            if (code && inCodeSets(code, sets)) {
-              filtered[id] = b;
-            }
-          }
-          return filtered;
-        }
         return s.buses;
       }
       const target = s.selectedCorridor;
@@ -905,20 +851,6 @@ export const useBusStore = defineStore("buses", {
     },
     visibleStops(s): BusStop[] {
       if (!s.selectedCorridor) {
-        if (s.selectedStopId && this.selectedStopCorridorCodes.length > 0) {
-          const sets = buildCodeSets(this.selectedStopCorridorCodes);
-          const matched = s.stops.filter(
-            (stop) =>
-              stop.sh_id === s.selectedStopId ||
-              inCodeSets(stop.kor, sets) ||
-              stop.corridors.some((code) => inCodeSets(code, sets)),
-          );
-          const sel = this.selectedStop;
-          if (sel && !matched.some((st) => st.sh_id === sel.sh_id)) {
-            matched.push(sel);
-          }
-          return matched;
-        }
         return s.stops;
       }
       const target = s.selectedCorridor;
@@ -1029,11 +961,6 @@ export const useBusStore = defineStore("buses", {
     visibleCorridorLines(): CorridorLine[] {
       const lines: CorridorLine[] = this.corridorLines;
       if (!this.selectedCorridor) {
-        if (this.selectedStopId && this.selectedStopCorridorCodes.length > 0) {
-          const sets = buildCodeSets(this.selectedStopCorridorCodes);
-          const filtered = lines.filter((l) => inCodeSets(l.code, sets));
-          return filtered.length > 0 ? filtered : lines;
-        }
         return lines;
       }
       const corridor = findCorridorByCode(this.corridors, this.selectedCorridor);
@@ -1268,22 +1195,6 @@ export const useBusStore = defineStore("buses", {
       }
     },
 
-    setSelectedStop(stopId: string | null) {
-      this.selectedStopId = stopId;
-    },
-
-    ensureStopLegs(stop: BusStop) {
-      const badges = stopServingCorridors(stop, this.stops, this.corridorColors, this.pref);
-      for (const badge of badges) {
-        if (!badge.trackable) continue;
-        const corridor = findCorridorByCode(this.corridors, badge.code);
-        void this.fetchLegStops(badge.code, "a");
-        if (!corridor || corridorHasTwoDirections(corridor)) {
-          void this.fetchLegStops(badge.code, "b");
-        }
-      }
-    },
-
     selectCorridor(code: string | null) {
       if (code === null) {
         this.selectedCorridor = null;
@@ -1466,7 +1377,6 @@ export const useBusStore = defineStore("buses", {
         this.busesVersion++;
         this.loadingLegs = {};
         this.selectedCorridor = null;
-        this.selectedStopId = null;
         this.socket?.emit("subscribe", pref);
         const memCached = cityCache.get(pref);
         if (memCached) {
