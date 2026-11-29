@@ -101,6 +101,8 @@ function moveStopAfter(stops: BusStop[], moveId: string, anchorId: string): void
   stops.splice(anchorIdx, 0, item);
 }
 
+const FD12_A_SKIP_STOPS = new Set(["0037962", "0037963", "0037350", "0037351"]);
+
 function normalizeLegStops(
   code: string,
   dir: Direction,
@@ -137,7 +139,7 @@ function normalizeLegStops(
     return stops;
   }
   if (normCode === "FD12" && dir === "a") {
-    return stops.filter((s) => s.sh_id !== "0037351");
+    return stops.filter((s) => !FD12_A_SKIP_STOPS.has(s.sh_id));
   }
   if (normCode === "R5" && dir === "a") {
     const seen = new Set<string>();

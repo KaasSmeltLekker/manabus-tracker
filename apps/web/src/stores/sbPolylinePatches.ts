@@ -309,9 +309,10 @@ export function patchSurabayaCorridorPoints(
   dir: Direction,
   pts: LatLng[],
 ): LatLng[] {
+  const normCode = /^\d+$/.test(code) ? `FD${code}` : code;
   let out = pts;
 
-  if (code === "FD4" && dir === "b") {
+  if (normCode === "FD4" && dir === "b") {
     const spurIdx = findClosestInRange(out, FD4_ATOM1_SPUR_TIP, 0, out.length - 1, 15);
     if (spurIdx >= 0) {
       const enterStart = Math.max(0, spurIdx - 50);
@@ -338,7 +339,7 @@ export function patchSurabayaCorridorPoints(
     return out;
   }
 
-  if (code === "FD4" && dir === "a") {
+  if (normCode === "FD4" && dir === "a") {
     const loopIdx = findClosestInRange(out, FD4_SIAGA_LOOP, 0, out.length - 1, 25);
     if (loopIdx >= 0) {
       const entryIdx = findClosestInRange(
@@ -366,7 +367,7 @@ export function patchSurabayaCorridorPoints(
     return out;
   }
 
-  if (code === "FD10" && dir === "a") {
+  if (normCode === "FD10" && dir === "a") {
     const loopIdx = findClosestInRange(out, FD4_SIAGA_LOOP, 0, out.length - 1, 25);
     if (loopIdx >= 0) {
       const entryIdx = findClosestInRange(
@@ -390,7 +391,7 @@ export function patchSurabayaCorridorPoints(
     return out;
   }
 
-  if (code === "FD10" && dir === "b") {
+  if (normCode === "FD10" && dir === "b") {
     if (approxMeters(out[0], FD4_ATOM1_SPUR_TIP) <= 15) {
       const startIdx = findClosestInRange(out, FD10_ATOM2_TERMINUS, 1, 50, 10);
       if (startIdx > 0) {
@@ -429,7 +430,7 @@ export function patchSurabayaCorridorPoints(
     return out;
   }
 
-  if (code === "R5" && dir === "a") {
+  if (normCode === "R5" && dir === "a") {
     out = stripSpur(out, R5_BENOWO_SPUR_TIP, R5_BENOWO_ROAD);
     out = stripSpur(out, R5_BIBIS_SPUR_TIP, R5_BIBIS_ROAD);
     const uturnIdx = findClosestInRange(out, R5_SIMO_UTURN_TURN, 0, out.length - 1, 6);
@@ -444,7 +445,7 @@ export function patchSurabayaCorridorPoints(
     return out;
   }
 
-  if (code === "FD12" && dir === "a") {
+  if (normCode === "FD12" && dir === "a") {
     const loopIdx = findClosestInRange(out, FD12_GUNUNG_ANYAR_LOOP, 0, out.length - 1, 15);
     if (loopIdx >= 0) {
       const enterIdx = findClosestInRange(
@@ -469,7 +470,7 @@ export function patchSurabayaCorridorPoints(
     return out;
   }
 
-  if (code === "FD2" && dir === "b") {
+  if (normCode === "FD2" && dir === "b") {
     return replaceDetour(
       out,
       FD2_KARTINI_SKIP,
@@ -480,7 +481,7 @@ export function patchSurabayaCorridorPoints(
     );
   }
 
-  if (code === "FD3" && dir === "a") {
+  if (normCode === "FD3" && dir === "a") {
     return replaceDetour(out, FD3_SEMOLOWARU_JOG, FD3_SEMOLOWARU_CORNER, FD3_SEMOLOWARU_SOUTH, [], {
       detourMax: 5,
       enterMax: 5,
@@ -490,7 +491,7 @@ export function patchSurabayaCorridorPoints(
     });
   }
 
-  if (code === "FD3" && dir === "b") {
+  if (normCode === "FD3" && dir === "b") {
     return replaceDetour(
       out,
       FD3_WONOKROMO_DETOUR,
@@ -501,7 +502,7 @@ export function patchSurabayaCorridorPoints(
     );
   }
 
-  if (code === "FD5" && dir === "a") {
+  if (normCode === "FD5" && dir === "a") {
     return replaceDetour(
       out,
       FD5_PTC_A_DETOUR,
@@ -512,7 +513,7 @@ export function patchSurabayaCorridorPoints(
     );
   }
 
-  if (code === "FD5" && dir === "b") {
+  if (normCode === "FD5" && dir === "b") {
     out = replaceDetour(
       out,
       FD5_DUKUH_KUPANG_DETOUR,
@@ -533,7 +534,7 @@ export function patchSurabayaCorridorPoints(
     return out;
   }
 
-  if (code === "R2" && dir === "a") {
+  if (normCode === "R2" && dir === "a") {
     out = stripSpur(out, R2_PRADAH_SPUR_TIP, R2_PRADAH_ROAD);
     if (approxMeters(out[out.length - 1], R2_BUNDARAN_UNESA_END) <= 15) {
       out = [...out, ...R2_UNESA_UTURN_TAIL];
@@ -541,7 +542,7 @@ export function patchSurabayaCorridorPoints(
     return out;
   }
 
-  if (code === "R2" && dir === "b") {
+  if (normCode === "R2" && dir === "b") {
     if (
       approxMeters(out[0], R2_UNESA_START_HOOK) <= 8 &&
       approxMeters(out[1], R2_UNESA_START_ROAD) <= 8
@@ -551,7 +552,7 @@ export function patchSurabayaCorridorPoints(
     return out;
   }
 
-  if ((code === "R4" || code === "R1") && dir === "a") {
+  if ((normCode === "R4" || normCode === "R1") && dir === "a") {
     return replaceDetour(
       out,
       R4_SIWALANKERTO_DETOUR,
@@ -562,14 +563,14 @@ export function patchSurabayaCorridorPoints(
     );
   }
 
-  if (code === "FD8" && dir === "b") {
+  if (normCode === "FD8" && dir === "b") {
     return replaceDetour(out, FD8_JONO_SW_UTURN, FD8_JONO_NE_TURN, FD8_JONO_REJOIN, [], {
       beforeSpan: 16,
       afterSpan: 6,
     });
   }
 
-  if (code === "FD9" && dir === "a") {
+  if (normCode === "FD9" && dir === "a") {
     out = replaceDetour(out, FD9_MENANGGAL_DIP, FD9_MENANGGAL_S, FD9_MENANGGAL_N, [], {
       detourMax: 8,
       enterMax: 8,
@@ -606,7 +607,7 @@ export function patchSurabayaCorridorPoints(
     return out;
   }
 
-  if (code === "FD9" && dir === "b") {
+  if (normCode === "FD9" && dir === "b") {
     out = replaceDetour(
       out,
       FD9_BALONG_TIP,
@@ -634,7 +635,7 @@ export function patchSurabayaCorridorPoints(
     return out;
   }
 
-  if (code === "FD13" && dir === "a") {
+  if (normCode === "FD13" && dir === "a") {
     return replaceDetour(out, YOS_SUDARSO_LOOP_W, YOS_SUDARSO_S, YOS_SUDARSO_N, [], {
       detourMax: 8,
       enterMax: 8,
@@ -644,7 +645,7 @@ export function patchSurabayaCorridorPoints(
     });
   }
 
-  if (code !== "FD7") return out;
+  if (normCode !== "FD7") return out;
 
   if (dir === "a") {
     out = replaceDetour(
