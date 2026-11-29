@@ -2,7 +2,7 @@ import { markRaw } from "vue";
 import { acceptHMRUpdate, defineStore } from "pinia";
 import { io, type Socket } from "socket.io-client";
 import { SOCKET_BASE, apiUrl } from "../config";
-import { approxMeters, projectStopToLine } from "./polylineUtils";
+import { approxMeters, projectPointOnLineRange, projectStopToLine } from "./polylineUtils";
 import {
   type Bus,
   type BusStop,
@@ -32,6 +32,7 @@ import {
 import {
   corridorLegPoints,
   computeStopArrivals,
+  resolveStopDirectionForCorridor,
   stopServingCorridors,
 } from "./arrivals";
 
@@ -107,15 +108,16 @@ function normalizeLegStops(
   pref = "3501",
 ): BusStop[] {
   if (pref !== "3501") return stops;
-  if (code === "FD4" && dir === "b") {
+  const normCode = /^\d+$/.test(code) ? `FD${code}` : code;
+  if (normCode === "FD4" && dir === "b") {
     return stops.filter((s) => s.sh_id !== "0040334");
   }
-  if (code === "FD10" && dir === "a") {
+  if (normCode === "FD10" && dir === "a") {
     const out = [...stops];
     moveStopAfter(out, "0040338", "0040334");
     return out;
   }
-  if (code === "FD10" && dir === "b") {
+  if (normCode === "FD10" && dir === "b") {
     const seen = new Set<string>();
     const out: BusStop[] = [];
     for (const s of stops) {
@@ -126,7 +128,7 @@ function normalizeLegStops(
     }
     return out;
   }
-  if (code === "FD6" && dir === "b") {
+  if (normCode === "FD6" && dir === "b") {
     const last = stops[stops.length - 1];
     if (last && last.sh_id !== "0040100") {
       const existing = stops.find((s) => s.sh_id === "0040100") ?? TERMINAL_JOYOBOYO_FD6;
@@ -134,10 +136,10 @@ function normalizeLegStops(
     }
     return stops;
   }
-  if (code === "FD12" && dir === "a") {
+  if (normCode === "FD12" && dir === "a") {
     return stops.filter((s) => s.sh_id !== "0037351");
   }
-  if (code === "R5" && dir === "a") {
+  if (normCode === "R5" && dir === "a") {
     const seen = new Set<string>();
     const out: BusStop[] = [];
     for (const s of stops) {
@@ -148,16 +150,60 @@ function normalizeLegStops(
     }
     return out;
   }
-  if (code === "FD9" && dir === "b") {
+  if (normCode === "FD9" && dir === "b") {
     const out = [...stops];
     moveStopAfter(out, "0043816", "0037944");
     return out;
   }
-  if (code !== "FD7" || dir !== "b") return stops;
+  if (normCode !== "FD7" || dir !== "b") return stops;
   const out = [...stops];
   moveStopAfter(out, "0043744", "0043421");
   moveStopAfter(out, "0040353", "0043744");
   return out;
+}
+
+function insertStopsAlongPolyline(
+  baseStops: BusStop[],
+  extraStops: BusStop[],
+  corridor: Corridor | undefined,
+  dir: Direction,
+): BusStop[] {
+  const existingIds = new Set(baseStops.map((s) => s.sh_id));
+  const uniqueExtras: BusStop[] = [];
+  for (const s of extraStops) {
+    if (existingIds.has(s.sh_id)) continue;
+    existingIds.add(s.sh_id);
+    uniqueExtras.push(s);
+  }
+  if (uniqueExtras.length === 0) return baseStops;
+  const line = corridor ? corridorLegPoints(corridor, dir) : [];
+  if (line.length < 2) return [...baseStops, ...uniqueExtras];
+
+  const items: { stop: BusStop; pos: number; order: number }[] = [];
+  let cursor = 0;
+  for (let i = 0; i < baseStops.length; i++) {
+    const s = baseStops[i];
+    let proj = projectPointOnLineRange(
+      s.lat,
+      s.lng,
+      line,
+      Math.max(0, cursor - 80),
+      Infinity,
+    );
+    if (proj.dist > 140) {
+      proj = projectStopToLine(s.lat, s.lng, line);
+    }
+    const pos = Math.max(cursor, proj.pos);
+    cursor = pos;
+    items.push({ stop: s, pos, order: i });
+  }
+  for (let j = 0; j < uniqueExtras.length; j++) {
+    const extra = uniqueExtras[j];
+    const pos = projectStopToLine(extra.lat, extra.lng, line).pos;
+    items.push({ stop: extra, pos, order: baseStops.length + j });
+  }
+  items.sort((a, b) => a.pos - b.pos || a.order - b.order);
+  return items.map((item) => item.stop);
 }
 
 function fallbackLegStops(
@@ -188,6 +234,10 @@ function fallbackLegStops(
     const nearTerminal =
       approxMeters([stop.lat, stop.lng], startPt) <= 70 ||
       approxMeters([stop.lat, stop.lng], endPt) <= 70;
+    const forcedDir = resolveStopDirectionForCorridor(stop, corridor);
+    if (forcedDir !== null && forcedDir !== dir && !nearTerminal) {
+      continue;
+    }
     const stopTw = stop.toward.toLowerCase();
     const towardMatch =
       targetToward.length > 0 &&
@@ -414,29 +464,54 @@ function sameStopIdentity(a: BusStop, b: BusStop): boolean {
 }
 
 function mergeCombinedStops(legA: BusStop[], legB: BusStop[], extras: BusStop[]): BusStop[] {
-  const seenId = new Set<string>();
-  const seenNameCoord = new Set<string>();
-  const out: BusStop[] = [];
-  const lists = [legA, legB, extras];
-  const closingLeg = legB.length > 0 ? legB : legA.length >= 2 ? legA : null;
-
-  for (const list of lists) {
+  const dedupeLeg = (list: BusStop[], keepClosing: boolean): BusStop[] => {
+    const seenId = new Set<string>();
+    const seenNameCoord = new Set<string>();
+    const res: BusStop[] = [];
     for (let i = 0; i < list.length; i++) {
       const stop = list[i];
-      const isClosingStop = list === closingLeg && i === list.length - 1;
+      const isClosingStop = keepClosing && i === list.length - 1;
       const nameKey = `${stop.sh_name.trim().toLowerCase()}|${stop.lat.toFixed(3)},${stop.lng.toFixed(3)}`;
       const alreadySeen = seenId.has(stop.sh_id) || seenNameCoord.has(nameKey);
       if (alreadySeen) {
-        if (isClosingStop && out.length >= 2 && !sameStopIdentity(out[out.length - 1], stop)) {
-          out.push(stop);
+        if (isClosingStop && res.length >= 2 && !sameStopIdentity(res[res.length - 1], stop)) {
+          res.push(stop);
         }
         continue;
       }
       seenId.add(stop.sh_id);
       seenNameCoord.add(nameKey);
+      res.push(stop);
+    }
+    return res;
+  };
+
+  const cleanA = dedupeLeg(legA, legB.length === 0);
+  const cleanB = dedupeLeg(legB, true);
+  const out: BusStop[] = [...cleanA];
+
+  if (cleanB.length > 0) {
+    const startIdx =
+      out.length > 0 && sameStopIdentity(out[out.length - 1], cleanB[0]) ? 1 : 0;
+    for (let i = startIdx; i < cleanB.length; i++) {
+      out.push(cleanB[i]);
+    }
+  }
+
+  if (extras.length > 0) {
+    const outIds = new Set(out.map((s) => s.sh_id));
+    const outNameCoords = new Set(
+      out.map((s) => `${s.sh_name.trim().toLowerCase()}|${s.lat.toFixed(3)},${s.lng.toFixed(3)}`),
+    );
+    for (const stop of extras) {
+      const nameKey = `${stop.sh_name.trim().toLowerCase()}|${stop.lat.toFixed(3)},${stop.lng.toFixed(3)}`;
+      if (outIds.has(stop.sh_id) || outNameCoords.has(nameKey)) continue;
+      outIds.add(stop.sh_id);
+      outNameCoords.add(nameKey);
       out.push(stop);
     }
   }
+
   return out;
 }
 
@@ -638,7 +713,45 @@ export const useBusStore = defineStore("buses", {
               s.pref,
             )
         : [];
-      return mergeCombinedStops(legA, legB, corridorStops);
+      const existingIds = new Set<string>();
+      for (const st of legA) existingIds.add(st.sh_id);
+      for (const st of legB) existingIds.add(st.sh_id);
+      const missing = corridorStops.filter((stop) => !existingIds.has(stop.sh_id));
+      if (missing.length > 0 && corridor) {
+        const extraA: BusStop[] = [];
+        const extraB: BusStop[] = [];
+        const unassigned: BusStop[] = [];
+        const lineA = corridorLegPoints(corridor, "a");
+        const lineB = twoDir ? corridorLegPoints(corridor, "b") : [];
+        for (const stop of missing) {
+          if (!twoDir) {
+            extraA.push(stop);
+            continue;
+          }
+          const forced = resolveStopDirectionForCorridor(stop, corridor);
+          if (forced === "a") {
+            extraA.push(stop);
+          } else if (forced === "b") {
+            extraB.push(stop);
+          } else if (lineA.length >= 2 && lineB.length >= 2) {
+            const dA = projectStopToLine(stop.lat, stop.lng, lineA).dist;
+            const dB = projectStopToLine(stop.lat, stop.lng, lineB).dist;
+            if (dA <= dB) extraA.push(stop);
+            else extraB.push(stop);
+          } else {
+            unassigned.push(stop);
+          }
+        }
+        const finalLegA = insertStopsAlongPolyline(legA, extraA, corridor, "a");
+        const finalLegB = twoDir
+          ? insertStopsAlongPolyline(legB, extraB, corridor, "b")
+          : [];
+        return mergeCombinedStops(finalLegA, finalLegB, unassigned);
+      }
+      if (missing.length > 0) {
+        return mergeCombinedStops(legA, legB, missing);
+      }
+      return mergeCombinedStops(legA, legB, []);
     },
     corridorLines: (s): CorridorLine[] => {
       const lines: CorridorLine[] = [];
@@ -859,13 +972,20 @@ export const useBusStore = defineStore("buses", {
         if (this.pref !== targetPref) return;
         const rows = (json.data ?? []) as RawStop[];
         if (!Array.isArray(rows) || rows.length === 0) return;
-        const stops: BusStop[] = [];
+        const baseStops: BusStop[] = [];
+        const injectedStops: BusStop[] = [];
         for (const r of rows) {
           const stop = normalizeStopRow(r, targetPref, code, fallbackColor);
-          if (stop) stops.push(stop);
+          if (!stop) continue;
+          if (r.added_override || stop.sh_id.startsWith("custom-")) {
+            injectedStops.push(stop);
+          } else {
+            baseStops.push(stop);
+          }
         }
-        if (stops.length > 0 && this.pref === targetPref) {
-          this.legStops[key] = normalizeLegStops(code, dir, stops, targetPref);
+        const ordered = insertStopsAlongPolyline(baseStops, injectedStops, corridor, dir);
+        if (ordered.length > 0 && this.pref === targetPref) {
+          this.legStops[key] = normalizeLegStops(code, dir, ordered, targetPref);
         }
       } catch {
       } finally {

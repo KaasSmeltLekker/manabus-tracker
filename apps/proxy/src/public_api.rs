@@ -1193,9 +1193,15 @@ async fn api_corridor_stops(
         );
     };
     let canonical_code = corridor_str(corridor_row, &["kor", "kode", "corridor", "route_code"]);
-    let raw_origin = corridor_str(corridor_row, &["origin"]);
-    let raw_toward = corridor_str(corridor_row, &["toward"]);
-    if raw_origin.is_empty() || raw_toward.is_empty() {
+    let raw_origin_exact = corridor_row
+        .get("origin")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let raw_toward_exact = corridor_row
+        .get("toward")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if raw_origin_exact.trim().is_empty() || raw_toward_exact.trim().is_empty() {
         return public_json(
             StatusCode::OK,
             json!({
@@ -1212,19 +1218,21 @@ async fn api_corridor_stops(
             rate,
         );
     }
-    let (origin, toward) = if dir == "a" {
-        (raw_origin, raw_toward)
+    let (up_origin, up_toward) = if dir == "a" {
+        (raw_origin_exact.to_string(), raw_toward_exact.to_string())
     } else {
-        (raw_toward, raw_origin)
+        (raw_toward_exact.to_string(), raw_origin_exact.to_string())
     };
     let pref_clone = city.pref.to_string();
-    let leg_key = format!("raw:route-corridor:{pref_clone}:{canonical_code}:{origin}:{toward}");
+    let leg_key = format!("raw:route-corridor:{pref_clone}:{canonical_code}:{up_origin}:{up_toward}");
     let query_obj = RouteCorridorQuery {
         pref: Some(pref_clone.clone()),
         kor: canonical_code.clone(),
-        origin: origin.clone(),
-        toward: toward.clone(),
+        origin: up_origin.clone(),
+        toward: up_toward.clone(),
     };
+    let origin = up_origin.trim().to_string();
+    let toward = up_toward.trim().to_string();
     let stops_payload = match cached_json_value(state.clone(), leg_key, move |st| async move {
         fetch_route_corridor_raw(&st, &query_obj, &pref_clone).await
     })

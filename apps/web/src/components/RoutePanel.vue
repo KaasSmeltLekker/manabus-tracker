@@ -69,11 +69,9 @@ const terminusStopIds = computed(() => {
   const ids = new Set<string>();
   const list = visibleStops.value;
   if (list.length === 0) return ids;
-  ids.add(list[0].sh_id);
   const keyA = `${selectedCorridor.value ?? props.code}|a`;
   const legA = legStops.value[keyA];
   if (legA && legA.length >= 2) {
-    ids.add(legA[0].sh_id);
     ids.add(legA[legA.length - 1].sh_id);
   } else {
     const towardRaw = corridor.value?.toward?.trim().toLowerCase() ?? "";

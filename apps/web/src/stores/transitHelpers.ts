@@ -89,6 +89,7 @@ export interface RawStop {
   color_koridor?: string;
   color?: string;
   toward?: string;
+  added_override?: boolean;
 }
 
 interface Operator {

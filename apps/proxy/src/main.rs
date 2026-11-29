@@ -6,8 +6,8 @@ mod temanbus;
 
 use admin::{
     apply_corridor_overrides, apply_leg_stop_overrides, apply_stop_overrides, extract_secret,
-    extract_username, upstream_kor_for, verify_secret, AdminStore, CityPopup, CustomBus,
-    CustomCorridor, CustomStop, GistConfig, MenuLink,
+    extract_username, resolve_upstream_leg_endpoints, verify_secret, AdminStore, CityPopup,
+    CustomBus, CustomCorridor, CustomStop, GistConfig, MenuLink,
 };
 use axum::{
     body::Bytes,
@@ -825,9 +825,17 @@ async fn fetch_route_corridor(
     pref: &str,
 ) -> anyhow::Result<Value> {
     let data = state.admin_store.snapshot().await;
-    let upstream_kor = upstream_kor_for(&data, pref, &q.kor);
+    let raw_corridors = fetch_raw_cached(state, "getCorridor", pref).await.ok();
+    let raw_rows: &[Value] = raw_corridors
+        .as_ref()
+        .and_then(|v| v.get("data"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let (upstream_kor, up_origin, up_toward) =
+        resolve_upstream_leg_endpoints(raw_rows, &data, pref, &q.kor, &q.origin, &q.toward);
     let mut parsed =
-        fetch_route_corridor_upstream(state, pref, &upstream_kor, &q.origin, &q.toward).await?;
+        fetch_route_corridor_upstream(state, pref, &upstream_kor, &up_origin, &up_toward).await?;
     apply_leg_stop_overrides(&mut parsed, &data, pref, &q.kor, &q.toward);
     Ok(parsed)
 }

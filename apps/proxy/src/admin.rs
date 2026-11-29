@@ -919,6 +919,95 @@ pub fn upstream_kor_for(data: &AdminData, pref: &str, kor: &str) -> String {
     kor.to_string()
 }
 
+pub fn resolve_upstream_leg_endpoints(
+    raw_corridors: &[Value],
+    data: &AdminData,
+    pref: &str,
+    kor: &str,
+    req_origin: &str,
+    req_toward: &str,
+) -> (String, String, String) {
+    let upstream_kor = upstream_kor_for(data, pref, kor);
+    let target_upstream = norm_code(&upstream_kor);
+    let raw_row = raw_corridors.iter().find(|row| {
+        ["kor", "kode", "corridor", "route_code"]
+            .iter()
+            .filter_map(|k| row.get(*k).and_then(Value::as_str))
+            .any(|v| norm_code(v) == target_upstream)
+    });
+    let Some(row) = raw_row else {
+        return (upstream_kor, req_origin.to_string(), req_toward.to_string());
+    };
+    let raw_origin = row.get("origin").and_then(Value::as_str).unwrap_or("");
+    let raw_toward = row.get("toward").and_then(Value::as_str).unwrap_or("");
+    if raw_origin.trim().is_empty() || raw_toward.trim().is_empty() {
+        return (upstream_kor, req_origin.to_string(), req_toward.to_string());
+    }
+
+    let ro = req_origin.trim();
+    let rt = req_toward.trim();
+    let target_kor = norm_code(kor);
+    let ov_corridor = data.cities.get(pref).and_then(|city| {
+        city.added_corridors
+            .iter()
+            .find(|c| norm_code(&c.kor) == target_kor)
+    });
+
+    let is_reverse = if let Some(ov) = ov_corridor {
+        let ov_o = ov.origin.trim();
+        let ov_t = ov.toward.trim();
+        if !ov_o.is_empty() && !ov_t.is_empty() {
+            if ro.eq_ignore_ascii_case(ov_t) && rt.eq_ignore_ascii_case(ov_o) {
+                true
+            } else if ro.eq_ignore_ascii_case(ov_o) && rt.eq_ignore_ascii_case(ov_t) {
+                false
+            } else if ro.eq_ignore_ascii_case(raw_toward.trim())
+                && rt.eq_ignore_ascii_case(raw_origin.trim())
+            {
+                true
+            } else if ro.eq_ignore_ascii_case(raw_origin.trim())
+                && rt.eq_ignore_ascii_case(raw_toward.trim())
+            {
+                false
+            } else {
+                let fwd = toward_matches_leg(ro, raw_origin) && toward_matches_leg(rt, raw_toward);
+                let rev = toward_matches_leg(ro, raw_toward) && toward_matches_leg(rt, raw_origin);
+                rev && !fwd
+            }
+        } else if ro.eq_ignore_ascii_case(raw_toward.trim())
+            && rt.eq_ignore_ascii_case(raw_origin.trim())
+        {
+            true
+        } else if ro.eq_ignore_ascii_case(raw_origin.trim())
+            && rt.eq_ignore_ascii_case(raw_toward.trim())
+        {
+            false
+        } else {
+            let fwd = toward_matches_leg(ro, raw_origin) && toward_matches_leg(rt, raw_toward);
+            let rev = toward_matches_leg(ro, raw_toward) && toward_matches_leg(rt, raw_origin);
+            rev && !fwd
+        }
+    } else if ro.eq_ignore_ascii_case(raw_toward.trim())
+        && rt.eq_ignore_ascii_case(raw_origin.trim())
+    {
+        true
+    } else if ro.eq_ignore_ascii_case(raw_origin.trim())
+        && rt.eq_ignore_ascii_case(raw_toward.trim())
+    {
+        false
+    } else {
+        let fwd = toward_matches_leg(ro, raw_origin) && toward_matches_leg(rt, raw_toward);
+        let rev = toward_matches_leg(ro, raw_toward) && toward_matches_leg(rt, raw_origin);
+        rev && !fwd
+    };
+
+    if is_reverse {
+        (upstream_kor, raw_toward.to_string(), raw_origin.to_string())
+    } else {
+        (upstream_kor, raw_origin.to_string(), raw_toward.to_string())
+    }
+}
+
 fn renamed_corridor_map(city: &CityOverrides) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for c in &city.added_corridors {
@@ -1045,6 +1134,18 @@ pub fn apply_stop_overrides(payload: &mut Value, data: &AdminData, pref: &str) {
     }
 }
 
+fn toward_matches_leg(custom_tw: &str, target_tw: &str) -> bool {
+    let c = custom_tw.trim();
+    let t = target_tw.trim();
+    if c.is_empty() || t.is_empty() || c.eq_ignore_ascii_case(t) {
+        return true;
+    }
+    let c_lc = c.to_ascii_lowercase();
+    let t_lc = t.to_ascii_lowercase();
+    let min_len = c_lc.len().min(t_lc.len());
+    min_len >= 4 && (t_lc.contains(&c_lc) || c_lc.contains(&t_lc))
+}
+
 pub fn apply_leg_stop_overrides(
     payload: &mut Value,
     data: &AdminData,
@@ -1105,10 +1206,11 @@ pub fn apply_leg_stop_overrides(
             continue;
         }
         let custom_tw = custom.toward.trim();
-        let toward_matches =
-            target_tw.is_empty() || custom_tw.is_empty() || custom_tw.eq_ignore_ascii_case(target_tw);
-        if toward_matches {
-            if let Ok(val) = serde_json::to_value(custom) {
+        if toward_matches_leg(custom_tw, target_tw) {
+            if let Ok(mut val) = serde_json::to_value(custom) {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("added_override".into(), Value::Bool(true));
+                }
                 arr.push(val);
             }
         }
@@ -1395,7 +1497,7 @@ mod tests {
                 { "sh_id": "0044688", "sh_name": "Ngabean", "sh_lat": "-7.803712", "sh_lng": "110.356239", "kor": "1B", "in_koridor": "10|1B", "toward": "Halte Ngabean" }
             ]
         });
-        apply_leg_stop_overrides(&mut leg_to_ngabean, &data, "1", "1B", "Halte Ngabean");
+        apply_leg_stop_overrides(&mut leg_to_ngabean, &data, "1", "1B", "Halte Ngabean 1");
         let list_a = leg_to_ngabean["data"].as_array().unwrap();
         assert_eq!(list_a.len(), 2);
         assert_eq!(list_a[0]["sh_id"], "0044688");
@@ -1403,6 +1505,7 @@ mod tests {
         assert_eq!(list_a[0]["kor"], "1B");
         assert_eq!(list_a[0]["toward"], "Halte Ngabean");
         assert_eq!(list_a[1]["sh_id"], "custom-new-1b");
+        assert_eq!(list_a[1]["added_override"], true);
 
         let mut leg_from_ngabean = json!({
             "data": [
@@ -1414,6 +1517,125 @@ mod tests {
         assert_eq!(list_b.len(), 1);
         assert_eq!(list_b[0]["sh_id"], "0044688");
         assert_eq!(list_b[0]["sh_name"], "Ngabean - Transit");
+    }
+
+    #[test]
+    fn resolves_upstream_leg_endpoints_for_overrides_and_trailing_spaces() {
+        let mut data = AdminData::default();
+        data.cities.insert(
+            "3501".into(),
+            CityOverrides {
+                added_corridors: vec![
+                    CustomCorridor {
+                        id: "r2".into(),
+                        kor: "R2".into(),
+                        source_kor: None,
+                        route_name: "Kejawan Putih Tambak-UNESA".into(),
+                        via: None,
+                        origin: "Kejawan Putih Tambak".into(),
+                        toward: "UNESA".into(),
+                        jam_operasional: None,
+                        color: "#009973".into(),
+                        pref: "3501".into(),
+                        points_a: None,
+                        points_b: None,
+                    },
+                    CustomCorridor {
+                        id: "fd2".into(),
+                        kor: "2".into(),
+                        source_kor: Some("FD2".into()),
+                        route_name: "PnR Mayjend-Balai Kota".into(),
+                        via: None,
+                        origin: "Park and Ride Mayjend Sungkono".into(),
+                        toward: "Halte Balai Kota Surabaya".into(),
+                        jam_operasional: None,
+                        color: "#6b3324".into(),
+                        pref: "3501".into(),
+                        points_a: None,
+                        points_b: None,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let raw_corridors = vec![
+            json!({
+                "kor": "R2",
+                "origin": "Halte Kejawan Putih Tambak",
+                "toward": "Halte Unesa"
+            }),
+            json!({
+                "kor": "FD2",
+                "origin": "Park and Ride Mayjen Sungkono",
+                "toward": "Halte Balai Kota Surabaya"
+            }),
+            json!({
+                "kor": "FD5",
+                "origin": "Halte RS Bhakti Dharma Husada ",
+                "toward": "Park and Ride Mayjen Sungkono"
+            }),
+        ];
+
+        assert_eq!(
+            resolve_upstream_leg_endpoints(
+                &raw_corridors,
+                &data,
+                "3501",
+                "R2",
+                "Kejawan Putih Tambak",
+                "UNESA"
+            ),
+            (
+                "R2".into(),
+                "Halte Kejawan Putih Tambak".into(),
+                "Halte Unesa".into()
+            )
+        );
+        assert_eq!(
+            resolve_upstream_leg_endpoints(
+                &raw_corridors,
+                &data,
+                "3501",
+                "R2",
+                "UNESA",
+                "Kejawan Putih Tambak"
+            ),
+            (
+                "R2".into(),
+                "Halte Unesa".into(),
+                "Halte Kejawan Putih Tambak".into()
+            )
+        );
+        assert_eq!(
+            resolve_upstream_leg_endpoints(
+                &raw_corridors,
+                &data,
+                "3501",
+                "2",
+                "Park and Ride Mayjend Sungkono",
+                "Halte Balai Kota Surabaya"
+            ),
+            (
+                "FD2".into(),
+                "Park and Ride Mayjen Sungkono".into(),
+                "Halte Balai Kota Surabaya".into()
+            )
+        );
+        assert_eq!(
+            resolve_upstream_leg_endpoints(
+                &raw_corridors,
+                &data,
+                "3501",
+                "FD5",
+                "Park and Ride Mayjen Sungkono",
+                "Halte RS Bhakti Dharma Husada"
+            ),
+            (
+                "FD5".into(),
+                "Park and Ride Mayjen Sungkono".into(),
+                "Halte RS Bhakti Dharma Husada ".into()
+            )
+        );
     }
 
     #[tokio::test]

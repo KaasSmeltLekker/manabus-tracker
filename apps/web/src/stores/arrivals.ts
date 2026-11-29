@@ -148,7 +148,7 @@ function buildStopPositions(legStops: BusStop[], line: LatLng[]): number[] {
   return positions;
 }
 
-function resolveStopDirectionForCorridor(
+export function resolveStopDirectionForCorridor(
   stop: BusStop,
   corridor: Corridor,
 ): Direction | null {
