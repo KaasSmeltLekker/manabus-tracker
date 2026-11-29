@@ -9,6 +9,7 @@ import {
   corridorBadgeLabel,
   corridorCode,
   corridorDisplayName,
+  findCorridorByCode,
   lookupCorridorValue,
   normalizeColor,
   useBusStore,
@@ -129,7 +130,7 @@ const mobileBottomInset = computed(() => {
 const activeCorridorColor = computed(() => {
   const r = currentRoute.value;
   if (r.name !== "corridor") return "#0284c7";
-  const found = corridors.value.find((c) => corridorCode(c) === r.code);
+  const found = findCorridorByCode(corridors.value, r.code);
   return (
     normalizeColor(found?.color) ??
     lookupCorridorValue(corridorColors.value, r.code) ??
@@ -357,9 +358,17 @@ watch(
         const nextThemeColor =
           route.name === "admin"
             ? "#7f1d1d"
-            : route.name !== "home" && route.city === "yogyakarta"
-              ? "#eab308"
-              : "#715d80";
+            : route.name === "home"
+              ? "#715d80"
+              : route.city === "yogyakarta"
+                ? "#eab308"
+                : route.city === "bandung"
+                  ? "#1d4ed8"
+                  : route.city === "jatim"
+                    ? "#15803d"
+                    : route.city === "bali"
+                      ? "#c2410c"
+                      : "#715d80";
         themeMeta.setAttribute("content", nextThemeColor);
       }
     }
@@ -399,8 +408,8 @@ watch(
     } else if (route.name === "corridor") {
       store.setSelectedStop(null);
       store.setSelectedCorridor(route.code);
-      const found = list.find((c) => corridorCode(c) === route.code);
-      const label = corridorBadgeLabel(route.code);
+      const found = findCorridorByCode(list, route.code);
+      const label = corridorBadgeLabel(found ? corridorCode(found) : route.code);
       document.title = found
         ? `${label} ${corridorDisplayName(found)} · ManaBus?`
         : `${label} · ManaBus?`;
@@ -812,6 +821,27 @@ watch(
   --active-ring-border: #eab308;
   --active-ring-bg: rgba(234, 179, 8, 0.22);
 }
+:root[data-city="bandung"] {
+  --city-accent: #1d4ed8;
+  --city-accent-hover: #2563eb;
+  --city-accent-fg: #ffffff;
+  --active-ring-border: #1d4ed8;
+  --active-ring-bg: rgba(29, 78, 216, 0.22);
+}
+:root[data-city="jatim"] {
+  --city-accent: #15803d;
+  --city-accent-hover: #16a34a;
+  --city-accent-fg: #ffffff;
+  --active-ring-border: #15803d;
+  --active-ring-bg: rgba(21, 128, 61, 0.22);
+}
+:root[data-city="bali"] {
+  --city-accent: #c2410c;
+  --city-accent-hover: #ea580c;
+  --city-accent-fg: #ffffff;
+  --active-ring-border: #c2410c;
+  --active-ring-bg: rgba(194, 65, 12, 0.22);
+}
 html,
 body,
 #app {
@@ -1122,14 +1152,27 @@ button {
   flex-wrap: wrap;
   gap: 4px;
 }
+.stop-popup-badge-btn {
+  appearance: none;
+  border: none;
+  font-family: inherit;
+  cursor: pointer;
+  transition: opacity 140ms ease, transform 120ms ease;
+}
+.stop-popup-badge-btn:hover {
+  opacity: 0.9;
+}
+.stop-popup-badge-btn:active {
+  transform: scale(0.95);
+}
 .stop-popup-btn {
   margin-top: 10px;
   width: 100%;
   appearance: none;
   border: none;
   border-radius: 10px;
-  background: #715d80;
-  color: #ffffff;
+  background: var(--city-accent);
+  color: var(--city-accent-fg);
   font-family: inherit;
   font-size: 0.82rem;
   font-weight: 700;
@@ -1138,14 +1181,7 @@ button {
   transition: background-color 140ms ease;
 }
 .stop-popup-btn:hover {
-  background: #826d93;
-}
-:root[data-city="yogyakarta"] .stop-popup-btn {
-  background: #eab308;
-  color: #0f172a;
-}
-:root[data-city="yogyakarta"] .stop-popup-btn:hover {
-  background: #facc15;
+  background: var(--city-accent-hover);
 }
 .active-stop-icon {
   background: transparent;
@@ -1285,8 +1321,8 @@ button {
   appearance: none;
   border: none;
   border-radius: 8px;
-  background: #715d80;
-  color: #ffffff;
+  background: var(--city-accent);
+  color: var(--city-accent-fg);
   font-family: inherit;
   font-size: 0.85rem;
   font-weight: 700;
@@ -1294,14 +1330,7 @@ button {
   cursor: pointer;
 }
 .city-popup-ok:hover {
-  background: #826d93;
-}
-:root[data-city="yogyakarta"] .city-popup-ok {
-  background: #eab308;
-  color: #0f172a;
-}
-:root[data-city="yogyakarta"] .city-popup-ok:hover {
-  background: #facc15;
+  background: var(--city-accent-hover);
 }
 .conn-banner {
   background: var(--err-bg);

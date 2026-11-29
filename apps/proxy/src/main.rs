@@ -5,8 +5,8 @@ mod socket_bridge;
 mod temanbus;
 
 use admin::{
-    apply_corridor_overrides, apply_leg_stop_overrides, apply_stop_overrides, extract_secret,
-    extract_username, resolve_upstream_leg_endpoints, verify_secret, AdminStore, CityPopup,
+    apply_corridor_overrides, apply_leg_stop_overrides_full, apply_stop_overrides, extract_secret,
+    extract_username, resolve_upstream_leg_endpoints_with_dir, verify_secret, AdminStore, CityPopup,
     CustomBus, CustomCorridor, CustomStop, GistConfig, MenuLink,
 };
 use axum::{
@@ -332,7 +332,17 @@ async fn main() -> anyhow::Result<()> {
             warm_entry(&warm_state, "routes:3501".into(), || fetch_routes_merged(&warm_state, "3501")),
             warm_entry(&warm_state, "corridors:1".into(), || fetch_corridors_merged(&warm_state, "1")),
             warm_entry(&warm_state, "routes:1".into(), || fetch_routes_merged(&warm_state, "1")),
+            warm_entry(&warm_state, "corridors:5".into(), || fetch_corridors_merged(&warm_state, "5")),
+            warm_entry(&warm_state, "routes:5".into(), || fetch_routes_merged(&warm_state, "5")),
+            warm_entry(&warm_state, "corridors:15".into(), || fetch_corridors_merged(&warm_state, "15")),
+            warm_entry(&warm_state, "routes:15".into(), || fetch_routes_merged(&warm_state, "15")),
         );
+        if warm_state.temanbus.is_some() {
+            tokio::join!(
+                warm_entry(&warm_state, "corridors:63".into(), || fetch_corridors_merged(&warm_state, "63")),
+                warm_entry(&warm_state, "routes:63".into(), || fetch_routes_merged(&warm_state, "63")),
+            );
+        }
         tracing::info!("cache prewarmed");
     });
 
@@ -361,9 +371,12 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/admin/corridors", post(admin_upsert_corridor))
         .route("/api/admin/corridors/order", post(admin_set_corridor_order))
+        .route("/api/admin/corridors/groups", post(admin_set_corridor_groups))
+        .route("/api/admin/corridors/stop-order", post(admin_set_leg_stop_order))
         .route("/api/admin/corridors/:pref/:code", delete(admin_remove_corridor))
         .route("/api/admin/corridors/:pref/:code/restore", post(admin_restore_corridor))
         .route("/api/admin/stops", post(admin_upsert_stop))
+        .route("/api/admin/stops/bold", post(admin_set_stop_bold))
         .route("/api/admin/stops/:pref/:id", delete(admin_remove_stop))
         .route("/api/admin/stops/:pref/:id/restore", post(admin_restore_stop))
         .route("/api/admin/buses", post(admin_upsert_bus))
@@ -640,8 +653,15 @@ fn resolve_pref<'a>(requested: Option<&'a str>, default: &'a str) -> &'a str {
     }
 }
 
-async fn fetch_raw_cached(state: &AppState, endpoint: &str, pref: &str) -> anyhow::Result<Value> {
-    let raw_key = format!("raw:{endpoint}:{pref}");
+async fn fetch_with_cache<F, Fut>(
+    state: &AppState,
+    raw_key: String,
+    fetcher: F,
+) -> anyhow::Result<Value>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = anyhow::Result<Value>>,
+{
     let cached = {
         let guard = state.response_cache.read().await;
         guard.get(&raw_key).cloned()
@@ -653,7 +673,7 @@ async fn fetch_raw_cached(state: &AppState, endpoint: &str, pref: &str) -> anyho
             }
         }
     }
-    match fetch_with_pref(state, endpoint, pref).await {
+    match fetcher().await {
         Ok(val) => {
             if val.get("data").is_some() {
                 if let Ok(vec) = serde_json::to_vec(&val) {
@@ -680,6 +700,52 @@ async fn fetch_raw_cached(state: &AppState, endpoint: &str, pref: &str) -> anyho
             Err(e)
         }
     }
+}
+
+async fn fetch_temanbus_raw_routes(
+    state: &AppState,
+    bts_id: &str,
+    pref: &str,
+) -> anyhow::Result<Value> {
+    let client = state
+        .temanbus
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("temanbus disabled"))?;
+    fetch_with_cache(state, format!("raw:tb:routes:{pref}"), || {
+        client.fetch_routes(bts_id, pref)
+    })
+    .await
+}
+
+async fn fetch_temanbus_raw_stops(
+    state: &AppState,
+    bts_id: &str,
+    pref: &str,
+) -> anyhow::Result<Value> {
+    let client = state
+        .temanbus
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("temanbus disabled"))?;
+    fetch_with_cache(state, format!("raw:tb:stops:{pref}"), || {
+        client.fetch_stops(bts_id, pref)
+    })
+    .await
+}
+
+async fn fetch_raw_cached(state: &AppState, endpoint: &str, pref: &str) -> anyhow::Result<Value> {
+    if let Some(bts_id) = temanbus::bts_id_for_pref(pref) {
+        if endpoint == "getCorridor" {
+            let raw = fetch_temanbus_raw_routes(state, bts_id, pref).await?;
+            return Ok(temanbus::routes_to_corridors(&raw, pref));
+        }
+        if endpoint == "getRoutes" {
+            return fetch_temanbus_raw_stops(state, bts_id, pref).await;
+        }
+    }
+    fetch_with_cache(state, format!("raw:{endpoint}:{pref}"), || {
+        fetch_with_pref(state, endpoint, pref)
+    })
+    .await
 }
 
 async fn fetch_corridors_merged(state: &AppState, pref: &str) -> anyhow::Result<Value> {
@@ -791,6 +857,13 @@ async fn fetch_route_corridor_upstream(
     origin: &str,
     toward: &str,
 ) -> anyhow::Result<Value> {
+    if let Some(bts_id) = temanbus::bts_id_for_pref(pref) {
+        let (routes, stops) = tokio::try_join!(
+            fetch_temanbus_raw_routes(state, bts_id, pref),
+            fetch_temanbus_raw_stops(state, bts_id, pref),
+        )?;
+        return Ok(temanbus::route_corridor_stops(&routes, &stops, kor, origin, toward));
+    }
     let token = get_gps_token(state).await?;
     let form = format!(
         "pref={}&kor={}&toward={}&origin={}",
@@ -832,11 +905,26 @@ async fn fetch_route_corridor(
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let (upstream_kor, up_origin, up_toward) =
-        resolve_upstream_leg_endpoints(raw_rows, &data, pref, &q.kor, &q.origin, &q.toward);
+    let (upstream_kor, up_origin, up_toward, dir) =
+        resolve_upstream_leg_endpoints_with_dir(raw_rows, &data, pref, &q.kor, &q.origin, &q.toward);
     let mut parsed =
         fetch_route_corridor_upstream(state, pref, &upstream_kor, &up_origin, &up_toward).await?;
-    apply_leg_stop_overrides(&mut parsed, &data, pref, &q.kor, &q.toward);
+    let raw_stops_val = fetch_raw_cached(state, "getRoutes", pref).await.ok();
+    let raw_stop_rows: &[Value] = raw_stops_val
+        .as_ref()
+        .and_then(|v| v.get("data"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    apply_leg_stop_overrides_full(
+        &mut parsed,
+        &data,
+        pref,
+        &q.kor,
+        dir,
+        &q.toward,
+        raw_stop_rows,
+    );
     Ok(parsed)
 }
 
@@ -1302,6 +1390,114 @@ async fn admin_set_corridor_order(
     }
     let pref = resolve_pref(payload.pref.as_deref(), &state.default_pref).to_string();
     match state.admin_store.set_corridor_order(&pref, payload.order).await {
+        Ok(overrides) => {
+            invalidate_city_cache(&state, &pref).await;
+            no_store_json(
+                StatusCode::OK,
+                serde_json::json!({ "ok": true, "overrides": overrides }),
+            )
+        }
+        Err(e) => no_store_json(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": e.to_string() }),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct GroupsPayload {
+    pref: Option<String>,
+    groups: Vec<String>,
+}
+
+async fn admin_set_corridor_groups(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(payload): Json<GroupsPayload>,
+) -> Response {
+    if let Some(resp) = require_admin(&state, &headers, Some(addr.ip())) {
+        return resp;
+    }
+    let pref = resolve_pref(payload.pref.as_deref(), &state.default_pref).to_string();
+    match state
+        .admin_store
+        .set_corridor_groups(&pref, payload.groups)
+        .await
+    {
+        Ok(overrides) => {
+            invalidate_city_cache(&state, &pref).await;
+            no_store_json(
+                StatusCode::OK,
+                serde_json::json!({ "ok": true, "overrides": overrides }),
+            )
+        }
+        Err(e) => no_store_json(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": e.to_string() }),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct LegStopOrderPayload {
+    pref: Option<String>,
+    code: String,
+    dir: String,
+    stop_ids: Vec<String>,
+}
+
+async fn admin_set_leg_stop_order(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(payload): Json<LegStopOrderPayload>,
+) -> Response {
+    if let Some(resp) = require_admin(&state, &headers, Some(addr.ip())) {
+        return resp;
+    }
+    let pref = resolve_pref(payload.pref.as_deref(), &state.default_pref).to_string();
+    match state
+        .admin_store
+        .set_leg_stop_order(&pref, &payload.code, &payload.dir, payload.stop_ids)
+        .await
+    {
+        Ok(overrides) => {
+            invalidate_city_cache(&state, &pref).await;
+            no_store_json(
+                StatusCode::OK,
+                serde_json::json!({ "ok": true, "overrides": overrides }),
+            )
+        }
+        Err(e) => no_store_json(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": e.to_string() }),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct BoldStopPayload {
+    pref: Option<String>,
+    sh_id: String,
+    bold: bool,
+}
+
+async fn admin_set_stop_bold(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(payload): Json<BoldStopPayload>,
+) -> Response {
+    if let Some(resp) = require_admin(&state, &headers, Some(addr.ip())) {
+        return resp;
+    }
+    let pref = resolve_pref(payload.pref.as_deref(), &state.default_pref).to_string();
+    match state
+        .admin_store
+        .set_stop_bold(&pref, &payload.sh_id, payload.bold)
+        .await
+    {
         Ok(overrides) => {
             invalidate_city_cache(&state, &pref).await;
             no_store_json(

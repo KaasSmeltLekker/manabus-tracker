@@ -1,18 +1,21 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { storeToRefs } from "pinia";
-import { activeCity, goCity, goCorridor } from "../router";
+import { type CityId, goBackFromCorridor, goCorridor } from "../router";
 import { wordOverlap } from "../stores/transitHelpers";
 import {
   compareCorridorCodes,
   contrastText,
+  corridorBadgeForKey,
   corridorBadgeLabel,
   corridorCode,
   corridorDisplayName,
   corridorDisplayVia,
   extraStopRoutes,
+  findCorridorByCode,
   formatIdleAge,
   formatOperatingHours,
+  isMergedCorridorCode,
   lookupCorridorValue,
   normalizeColor,
   sameCorridorCode,
@@ -43,7 +46,7 @@ const {
 } = storeToRefs(store);
 
 const corridor = computed(
-  () => corridors.value.find((c) => corridorCode(c) === props.code) ?? null,
+  () => findCorridorByCode(corridors.value, props.code) ?? null,
 );
 
 const routeColor = computed(
@@ -179,7 +182,27 @@ onBeforeUnmount(() => {
   chipsResizeObserver = null;
 });
 
-const sbtColor = computed(() => corridorColors.value.SBT ?? "#fbff00");
+const MERGED_BADGE_FALLBACK: Record<string, string> = {
+  SBT: "#fbff00",
+  JTML1: "#870f87",
+  JTML4: "#e147c5",
+};
+
+const MERGED_BADGE_LABEL: Record<string, string> = {
+  SBT: "SBT",
+  JTML1: "LUX",
+  JTML4: "LUX",
+};
+
+function mergedBusBadge(bus: Bus): { label: string; color: string } | null {
+  const raw = bus.corridor?.trim().toUpperCase() ?? "";
+  if (!raw || !isMergedCorridorCode(raw, store.pref)) return null;
+  const color =
+    lookupCorridorValue(corridorColors.value, raw) ??
+    MERGED_BADGE_FALLBACK[raw] ??
+    "#fbff00";
+  return { label: MERGED_BADGE_LABEL[raw] ?? raw, color };
+}
 
 const stopsById = computed(() => {
   const map = new Map<string, BusStop>();
@@ -198,7 +221,9 @@ const stopsByCoord = computed(() => {
   return map;
 });
 
-function otherRoutesFor(stop: BusStop): { code: string; color: string; linkable: boolean }[] {
+function otherRoutesFor(
+  stop: BusStop,
+): { code: string; color: string; linkable: boolean; city?: CityId }[] {
   const current = props.code.trim().toUpperCase();
   const coordKey = `${stop.lat.toFixed(6)},${stop.lng.toFixed(6)}`;
   const candidates: BusStop[] = [stop];
@@ -211,12 +236,11 @@ function otherRoutesFor(stop: BusStop): { code: string; color: string; linkable:
     }
   }
 
-  const isSurabaya = store.pref === "3501";
-  const map = new Map<string, { color: string; linkable: boolean }>();
+  const map = new Map<string, { color: string; linkable: boolean; city?: CityId }>();
   for (const entry of candidates) {
     for (let i = 0; i < entry.corridors.length; i++) {
       const code = entry.corridors[i].trim().toUpperCase();
-      if (!code || (isSurabaya && code === "SBT")) continue;
+      if (!code || isMergedCorridorCode(code, store.pref)) continue;
       if (sameCorridorCode(code, current)) continue;
       if (!map.has(code)) {
         const color =
@@ -230,17 +254,29 @@ function otherRoutesFor(stop: BusStop): { code: string; color: string; linkable:
 
   for (const extra of extraStopRoutes(stop, store.pref)) {
     if (!map.has(extra.code)) {
-      map.set(extra.code, { color: extra.color, linkable: false });
+      map.set(extra.code, {
+        color: extra.color,
+        linkable: Boolean(extra.city),
+        city: extra.city,
+      });
     }
   }
 
   return Array.from(map.entries())
     .sort((a, b) => compareCorridorCodes(a[0], b[0]))
-    .map(([code, entry]) => ({ code, color: entry.color, linkable: entry.linkable }));
+    .map(([code, entry]) => ({
+      code,
+      color: entry.color,
+      linkable: entry.linkable,
+      city: entry.city,
+    }));
 }
 
 const otherRoutesByStopId = computed(() => {
-  const map = new Map<string, { code: string; color: string; linkable: boolean }[]>();
+  const map = new Map<
+    string,
+    { code: string; color: string; linkable: boolean; city?: CityId }[]
+  >();
   for (const stop of visibleStops.value) {
     if (map.has(stop.sh_id)) continue;
     const list = otherRoutesFor(stop);
@@ -253,7 +289,7 @@ const otherRoutesByStopId = computed(() => {
 <template>
   <section class="route-panel" :style="{ '--route-color': routeColor }">
     <div class="panel-top">
-      <button type="button" class="back-btn" @click="goCity(activeCity())">
+      <button type="button" class="back-btn" @click="goBackFromCorridor()">
         <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M15.5 10H4.5M9.5 5l-5 5 5 5" />
         </svg>
@@ -265,7 +301,7 @@ const otherRoutesByStopId = computed(() => {
           class="route-block"
           :style="{ background: routeColor, color: contrastText(routeColor) }"
         >
-          {{ corridorBadgeLabel(code) }}
+          {{ corridorBadgeLabel(corridor ? corridorCode(corridor) : code) }}
         </span>
 
         <div class="route-title-card">
@@ -309,11 +345,14 @@ const otherRoutesByStopId = computed(() => {
               ></span>
               <span>{{ bus.name || bus.plate || bus.id }}</span>
               <span
-                v-if="store.pref === '3501' && bus.corridor?.trim().toUpperCase() === 'SBT'"
+                v-if="mergedBusBadge(bus)"
                 class="sbt-block"
-                :style="{ background: sbtColor, color: contrastText(sbtColor) }"
+                :style="{
+                  background: mergedBusBadge(bus)!.color,
+                  color: contrastText(mergedBusBadge(bus)!.color),
+                }"
               >
-                SBT
+                {{ mergedBusBadge(bus)!.label }}
               </span>
             </button>
           </div>
@@ -343,7 +382,7 @@ const otherRoutesByStopId = computed(() => {
             <span v-if="idx < visibleStops.length - 1" class="line-bottom"></span>
             <span class="stop-dot" :class="{ terminus: isTerminus(stop, idx) }"></span>
           </span>
-          <span class="stop-name" :class="{ terminus: isTerminus(stop, idx) }">{{
+          <span class="stop-name" :class="{ terminus: isTerminus(stop, idx), bold: stop.bold }">{{
             stop.sh_name
           }}</span>
         </button>
@@ -354,16 +393,16 @@ const otherRoutesByStopId = computed(() => {
               type="button"
               class="transfer-block"
               :style="{ background: other.color, color: contrastText(other.color) }"
-              @click="goCorridor(other.code)"
+              @click="goCorridor(other.code, other.city)"
             >
-              {{ corridorBadgeLabel(other.code) }}
+              {{ corridorBadgeForKey(corridors, other.code) }}
             </button>
             <span
               v-else
               class="transfer-block static"
               :style="{ background: other.color, color: contrastText(other.color) }"
             >
-              {{ corridorBadgeLabel(other.code) }}
+              {{ corridorBadgeForKey(corridors, other.code) }}
             </span>
           </template>
         </div>
@@ -652,7 +691,8 @@ const otherRoutesByStopId = computed(() => {
   flex: 1;
   min-width: 0;
 }
-.stop-name.terminus {
+.stop-name.terminus,
+.stop-name.bold {
   font-weight: 700;
   color: var(--text-strong);
 }

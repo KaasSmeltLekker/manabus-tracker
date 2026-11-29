@@ -816,7 +816,7 @@ async fn api_corridors(
             let mut list = Vec::new();
             for row in &rows {
                 let code = corridor_str(row, &["kor", "kode", "corridor", "route_code"]);
-                if code.is_empty() || (city.pref == "3501" && norm_code(&code) == "SBT") {
+                if code.is_empty() || merged_corridor_target(city.pref, &code).is_some() {
                     continue;
                 }
                 let name = corridor_str(row, &["route_name"]);
@@ -1323,9 +1323,8 @@ fn normalize_stop_json(row: &Value, pref: &str, order: Option<usize>) -> Option<
     if lat == 0.0 && lng == 0.0 {
         return None;
     }
-    let is_surabaya = pref == "3501";
     let primary_raw = corridor_str(row, &["kor"]);
-    let primary = if is_surabaya && norm_code(&primary_raw) == "SBT" {
+    let primary = if merged_corridor_target(pref, &primary_raw).is_some() {
         String::new()
     } else {
         primary_raw.to_uppercase()
@@ -1334,7 +1333,7 @@ fn normalize_stop_json(row: &Value, pref: &str, order: Option<usize>) -> Option<
     let mut corridors = Vec::new();
     for piece in in_kor.split('|') {
         let code = piece.trim().to_uppercase();
-        if code.is_empty() || (is_surabaya && norm_code(&code) == "SBT") {
+        if code.is_empty() || merged_corridor_target(pref, &code).is_some() {
             continue;
         }
         if !corridors.contains(&code) {
@@ -1374,13 +1373,20 @@ fn normalize_stop_json(row: &Value, pref: &str, order: Option<usize>) -> Option<
     Some(Value::Object(obj))
 }
 
+fn merged_corridor_target(pref: &str, code: &str) -> Option<&'static str> {
+    match (pref, norm_code(code).as_str()) {
+        ("3501", "SBT") => Some("R1"),
+        ("5", "JTML1") => Some("JTM1"),
+        ("5", "JTML4") => Some("JTM4"),
+        _ => None,
+    }
+}
+
 fn resolve_bus_corridor(raw: &str, pref: &str) -> String {
     let trimmed = raw.trim().to_uppercase();
-    let tracked = if pref == "3501" && norm_code(&trimmed) == "SBT" {
-        "R1".to_string()
-    } else {
-        trimmed
-    };
+    let tracked = merged_corridor_target(pref, &trimmed)
+        .map(str::to_string)
+        .unwrap_or(trimmed);
     if norm_code(&tracked).is_empty() {
         return String::new();
     }
@@ -1560,5 +1566,7 @@ mod tests {
         };
         let sbt_out = normalize_bus_json(&sbt_bus, "3501");
         assert_eq!(sbt_out["corridor"], "R1");
+        assert_eq!(super::resolve_bus_corridor("JTML1", "5"), "JTM1");
+        assert_eq!(super::resolve_bus_corridor("JTML4", "5"), "JTM4");
     }
 }

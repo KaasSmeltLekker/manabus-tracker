@@ -1,16 +1,23 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { storeToRefs } from "pinia";
-import { goAll, goCorridor, goStop } from "../router";
+import { type CityId, goAll, goCorridor, goStop } from "../router";
 import {
   compareCorridorCodes,
   contrastText,
+  corridorBadgeForKey,
   corridorBadgeLabel,
   corridorCode,
   corridorDisplayName,
   corridorDisplayVia,
+  corridorKey,
+  defaultCityGroups,
+  extraStopRoutes,
+  isMergedCorridorCode,
   lookupCorridorValue,
+  mergeGroupNames,
   normalizeColor,
+  resolveCorridorGroup,
   useBusStore,
   type BusStop,
   type Corridor,
@@ -29,7 +36,9 @@ const {
   pref,
   loadingCorridors,
   loadError,
+  corridors,
   visibleCorridors,
+  corridorGroups: customCityGroups,
   stops,
   busCountsByCorridor,
   stopCountsByCorridor,
@@ -59,6 +68,52 @@ const filteredCorridors = computed(() => {
   });
 });
 
+const corridorGroups = computed(() => {
+  const list = filteredCorridors.value;
+  if (list.length === 0) return [];
+  const known = mergeGroupNames(defaultCityGroups(pref.value), customCityGroups.value);
+  const nameByKey = new Map<string, string>();
+  const order: string[] = [];
+  for (const name of known) {
+    const key = name.toLowerCase();
+    if (!nameByKey.has(key)) {
+      nameByKey.set(key, name);
+      order.push(key);
+    }
+  }
+  const buckets = new Map<string, Corridor[]>();
+  const ungrouped: Corridor[] = [];
+  for (const c of list) {
+    const rawGroup = resolveCorridorGroup(c, pref.value);
+    if (!rawGroup) {
+      ungrouped.push(c);
+      continue;
+    }
+    const key = rawGroup.toLowerCase();
+    if (!nameByKey.has(key)) {
+      nameByKey.set(key, rawGroup);
+      order.push(key);
+    }
+    const bucket = buckets.get(key);
+    if (bucket) bucket.push(c);
+    else buckets.set(key, [c]);
+  }
+  const named = order
+    .map((key) => ({
+      key,
+      label: nameByKey.get(key) ?? key,
+      corridors: buckets.get(key) ?? [],
+    }))
+    .filter((g) => g.corridors.length > 0);
+  if (named.length === 0) {
+    return [{ key: "all", label: "", corridors: list }];
+  }
+  if (ungrouped.length > 0) {
+    named.push({ key: "ungrouped", label: "", corridors: ungrouped });
+  }
+  return named;
+});
+
 const matchedStops = computed(() => {
   const q = normalizedQuery.value;
   if (!q) return [];
@@ -73,38 +128,56 @@ const matchedStops = computed(() => {
 });
 
 function busCountFor(c: Corridor): number {
-  return lookupCorridorValue(busCountsByCorridor.value, corridorCode(c)) ?? 0;
+  const key = corridorKey(c);
+  return (
+    lookupCorridorValue(busCountsByCorridor.value, key) ??
+    lookupCorridorValue(busCountsByCorridor.value, corridorCode(c)) ??
+    0
+  );
 }
 
 function stopCountFor(c: Corridor): number {
-  return lookupCorridorValue(stopCountsByCorridor.value, corridorCode(c)) ?? 0;
+  const key = corridorKey(c);
+  return (
+    lookupCorridorValue(stopCountsByCorridor.value, key) ??
+    lookupCorridorValue(stopCountsByCorridor.value, corridorCode(c)) ??
+    0
+  );
 }
 
 function swatchColor(c: Corridor): string {
   return normalizeColor(c.color) ?? "#0284c7";
 }
 
-function stopBadgesFor(stop: BusStop): { code: string; color: string }[] {
-  const isSurabaya = pref.value === "3501";
-  const map = new Map<string, string>();
+function stopBadgesFor(stop: BusStop): { code: string; color: string; city?: CityId }[] {
+  const map = new Map<string, { color: string; city?: CityId }>();
   for (let i = 0; i < stop.corridors.length; i++) {
     const code = stop.corridors[i].trim().toUpperCase();
-    if (!code || (isSurabaya && code === "SBT") || map.has(code)) continue;
+    if (!code || isMergedCorridorCode(code, pref.value) || map.has(code)) continue;
     const color =
       lookupCorridorValue(corridorColors.value, code) ??
       stop.corridorColors[i] ??
       "#64748b";
-    map.set(code, color);
+    map.set(code, { color });
+  }
+  for (const extra of extraStopRoutes(stop, pref.value)) {
+    if (!map.has(extra.code)) {
+      map.set(extra.code, { color: extra.color, city: extra.city });
+    }
   }
   return Array.from(map.entries())
     .sort((a, b) => compareCorridorCodes(a[0], b[0]))
-    .map(([code, color]) => ({ code, color }));
+    .map(([code, item]) => ({ code, color: item.color, city: item.city }));
 }
 
-function onSelectStop(stop: BusStop, preferredCode?: string) {
+function onSelectStop(stop: BusStop, preferredCode?: string, targetCity?: CityId) {
+  if (preferredCode && targetCity) {
+    goCorridor(preferredCode, targetCity);
+    return;
+  }
   const badges = stopBadgesFor(stop);
   const target = preferredCode ?? badges[0]?.code ?? stop.kor;
-  if (!target || (pref.value === "3501" && target === "SBT")) return;
+  if (!target || isMergedCorridorCode(target, pref.value)) return;
   goCorridor(target);
   emit("selectStop", { code: target, stopId: stop.sh_id });
 }
@@ -163,29 +236,32 @@ function onSelectStop(stop: BusStop, preferredCode?: string) {
         </span>
       </a>
 
-      <ul v-if="filteredCorridors.length > 0" class="card-group">
-        <li v-for="c in filteredCorridors" :key="c.id" class="card-row">
-          <button
-            type="button"
-            class="corridor-item"
-            @click="goCorridor(corridorCode(c))"
-          >
-            <span
-              class="route-block"
-              :style="{ background: swatchColor(c), color: contrastText(swatchColor(c)) }"
+      <template v-for="group in corridorGroups" :key="group.key">
+        <p v-if="group.label" class="group-label">{{ group.label }}</p>
+        <ul class="card-group">
+          <li v-for="c in group.corridors" :key="`${c.id}-${corridorKey(c)}`" class="card-row">
+            <button
+              type="button"
+              class="corridor-item"
+              @click="goCorridor(corridorKey(c))"
             >
-              {{ corridorBadgeLabel(corridorCode(c)) }}
-            </span>
-            <span class="info">
-              <span class="name">{{ corridorDisplayName(c) }}</span>
-              <span v-if="corridorDisplayVia(c)" class="via">{{ corridorDisplayVia(c) }}</span>
-              <span class="meta">
-                {{ busCountFor(c) }} armada | {{ stopCountFor(c) }} pemberhentian
+              <span
+                class="route-block"
+                :style="{ background: swatchColor(c), color: contrastText(swatchColor(c)) }"
+              >
+                {{ corridorBadgeLabel(corridorCode(c)) }}
               </span>
-            </span>
-          </button>
-        </li>
-      </ul>
+              <span class="info">
+                <span class="name">{{ corridorDisplayName(c) }}</span>
+                <span v-if="corridorDisplayVia(c)" class="via">{{ corridorDisplayVia(c) }}</span>
+                <span class="meta">
+                  {{ busCountFor(c) }} armada | {{ stopCountFor(c) }} pemberhentian
+                </span>
+              </span>
+            </button>
+          </li>
+        </ul>
+      </template>
 
       <template v-if="matchedStops.length > 0">
         <p class="section-label">Halte</p>
@@ -206,9 +282,9 @@ function onSelectStop(stop: BusStop, preferredCode?: string) {
                   type="button"
                   class="mini-badge"
                   :style="{ background: b.color, color: contrastText(b.color) }"
-                  @click.stop="onSelectStop(s, b.code)"
+                  @click.stop="onSelectStop(s, b.code, b.city)"
                 >
-                  {{ corridorBadgeLabel(b.code) }}
+                  {{ corridorBadgeForKey(corridors, b.code) }}
                 </button>
               </div>
             </div>
@@ -381,6 +457,9 @@ function onSelectStop(stop: BusStop, preferredCode?: string) {
   border-radius: 14px;
   overflow: hidden;
 }
+.card-group + .card-group {
+  margin-top: 12px;
+}
 .card-row + .card-row {
   border-top: 1px solid var(--border-subtle);
 }
@@ -440,6 +519,16 @@ function onSelectStop(stop: BusStop, preferredCode?: string) {
   line-height: 1.25;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
+}
+.group-label {
+  margin: 14px 4px 8px;
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--text-secondary);
+  letter-spacing: -0.01em;
+}
+.group-label:first-child {
+  margin-top: 2px;
 }
 .section-label {
   margin: 14px 4px 8px;

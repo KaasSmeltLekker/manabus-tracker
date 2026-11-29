@@ -13,6 +13,7 @@ import {
   type Direction,
   type StopArrival,
   type StopRouteBadge,
+  type TargetCityId,
   busMatchesDirection,
   compareCorridorCodes,
   corridorCode,
@@ -20,6 +21,7 @@ import {
   extraStopRoutes,
   findCorridorByCode,
   formatStopLabel,
+  isMergedCorridorCode,
   lookupCorridorValue,
   normalizeColor,
   resolveCorridorAlias,
@@ -71,7 +73,6 @@ export function stopServingCorridors(
   colorMap: Record<string, string>,
   pref = "3501",
 ): StopRouteBadge[] {
-  const isSurabaya = pref === "3501";
   const coordKey = `${stop.lat.toFixed(6)},${stop.lng.toFixed(6)}`;
   const candidates: BusStop[] = [stop];
   for (const s of allStops) {
@@ -81,11 +82,11 @@ export function stopServingCorridors(
     }
   }
 
-  const map = new Map<string, { color: string; trackable: boolean }>();
+  const map = new Map<string, { color: string; trackable: boolean; city?: TargetCityId }>();
   for (const entry of candidates) {
     for (let i = 0; i < entry.corridors.length; i++) {
       const code = entry.corridors[i].trim().toUpperCase();
-      if (!code || (isSurabaya && code === "SBT")) continue;
+      if (!code || isMergedCorridorCode(code, pref)) continue;
       if (!map.has(code)) {
         const color =
           lookupCorridorValue(colorMap, code) ??
@@ -99,7 +100,7 @@ export function stopServingCorridors(
   for (const entry of candidates) {
     for (const extra of extraStopRoutes(entry, pref)) {
       if (!map.has(extra.code)) {
-        map.set(extra.code, { color: extra.color, trackable: false });
+        map.set(extra.code, { color: extra.color, trackable: false, city: extra.city });
       }
     }
   }
@@ -110,6 +111,7 @@ export function stopServingCorridors(
       code,
       color: item.color,
       trackable: item.trackable,
+      city: item.city,
     }));
 }
 

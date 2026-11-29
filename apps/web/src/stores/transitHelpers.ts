@@ -47,6 +47,7 @@ export interface Corridor {
   route_code?: string;
   source_kor?: string;
   sort_order?: number;
+  group?: string | null;
   route_name: string;
   via?: string | null;
   origin?: string;
@@ -77,6 +78,7 @@ export interface BusStop {
   corridorColors: string[];
   color: string;
   toward: string;
+  bold?: boolean;
 }
 
 export interface RawStop {
@@ -90,21 +92,31 @@ export interface RawStop {
   color?: string;
   toward?: string;
   added_override?: boolean;
+  bold?: boolean;
 }
 
 interface Operator {
   pref: string;
-  city: "surabaya" | "yogyakarta";
+  city: "surabaya" | "yogyakarta" | "bandung" | "jatim" | "bali";
   shortCode: string;
   label: string;
   name: string;
   center: [number, number];
 }
 
+export type TargetCityId = "surabaya" | "yogyakarta" | "bandung" | "jatim" | "bali";
+
+export interface ExtraStopRoute {
+  code: string;
+  color: string;
+  city?: TargetCityId;
+}
+
 export interface StopRouteBadge {
   code: string;
   color: string;
   trackable: boolean;
+  city?: TargetCityId;
 }
 
 export interface StopArrival {
@@ -139,6 +151,30 @@ export const OPERATORS: Operator[] = [
     label: "Yogyakarta",
     name: "Trans Jogja Istimewa",
     center: [-7.785927, 110.391675],
+  },
+  {
+    pref: "63",
+    city: "bandung",
+    shortCode: "BD",
+    label: "Bandung",
+    name: "Metro Jabar Trans",
+    center: [-6.9175, 107.6191],
+  },
+  {
+    pref: "5",
+    city: "jatim",
+    shortCode: "JTM",
+    label: "Jawa Timur",
+    name: "Trans Jatim",
+    center: [-7.2575, 112.7521],
+  },
+  {
+    pref: "15",
+    city: "bali",
+    shortCode: "DK",
+    label: "Bali",
+    name: "Trans Metro Dewata",
+    center: [-8.657325, 115.220325],
   },
 ];
 
@@ -198,11 +234,11 @@ const YK_ROUTE_VIA: Record<string, string> = {
 
 const IGNORED_STOP_WORDS = new Set(["halte", "terminal", "shelter", "rsud", "rs"]);
 
-const JTM1 = { code: "JTM1", color: "#36780a" };
-const JTM2 = { code: "JTM2", color: "#0389d2" };
-const JTM5 = { code: "JTM5", color: "#340c7e" };
+const JTM1: ExtraStopRoute = { code: "JTM1", color: "#36780a", city: "jatim" };
+const JTM2: ExtraStopRoute = { code: "JTM2", color: "#0389d2", city: "jatim" };
+const JTM5: ExtraStopRoute = { code: "JTM5", color: "#340c7e", city: "jatim" };
 
-const EXTRA_BY_ID: Record<string, { code: string; color: string }[]> = {
+const EXTRA_BY_ID: Record<string, ExtraStopRoute[]> = {
   "0042372": [JTM2],
   "0042278": [JTM2],
   "0038274": [JTM1, JTM5],
@@ -211,7 +247,7 @@ const EXTRA_BY_ID: Record<string, { code: string; color: string }[]> = {
   "0043854": [JTM5],
 };
 
-const EXTRA_BY_NAME: Record<string, { code: string; color: string }[]> = {
+const EXTRA_BY_NAME: Record<string, ExtraStopRoute[]> = {
   "halte siwalankerto 2": [JTM2],
   "halte dukuh menanggal": [JTM2],
   "terminal purabaya": [JTM1, JTM5],
@@ -228,12 +264,27 @@ export function sameCorridorCode(a: string, b: string): boolean {
   return a === b || compactCode(a) === compactCode(b);
 }
 
+export function corridorKey(c: Corridor): string {
+  return (c.source_kor?.trim() || corridorCode(c)).toUpperCase();
+}
+
+export function corridorBadgeForKey(corridors: Corridor[], rawCode: string): string {
+  const corridor = findCorridorByCode(corridors, rawCode);
+  return corridorBadgeLabel(corridor ? corridorCode(corridor) : rawCode);
+}
+
 export function findCorridorByCode(corridors: Corridor[], target: string): Corridor | undefined {
   const targetCompact = compactCode(target);
-  return corridors.find((c) => {
-    const code = corridorCode(c);
-    return code === target || compactCode(code) === targetCompact;
-  });
+  return (
+    corridors.find((c) => {
+      const key = corridorKey(c);
+      return key === target || compactCode(key) === targetCompact;
+    }) ??
+    corridors.find((c) => {
+      const code = corridorCode(c);
+      return code === target || compactCode(code) === targetCompact;
+    })
+  );
 }
 
 export function lookupCorridorValue<T>(
@@ -273,7 +324,8 @@ export function formatStopLabel(text: string): string {
     .replace(/\bngabean\b/g, "Ngabean")
     .replace(/\bJl\.?\s+Mataram\s+Hotel\s+Akur\b/gi, "Jl. Mataram")
     .replace(/\bMako\s+Lanal\s+Yogyakarta\b/gi, "TPB TNI AL (Utara)")
-    .replace(/\bTPB\s+TNI\s+AL\s+1\b/gi, "TPB TNI AL (Selatan)");
+    .replace(/\bTPB\s+TNI\s+AL\s+1\b/gi, "TPB TNI AL (Selatan)")
+    .replace(/\bTERMINAL\s+MAJALAYA\b/g, "Terminal Majalaya");
 }
 
 export function corridorBadgeLabel(code: string): string {
@@ -286,30 +338,83 @@ export function corridorHasTwoDirections(c: Corridor | null | undefined): boolea
   return Boolean(c?.points_b?.trim());
 }
 
+const TRACKING_ALIASES: Record<string, Record<string, string>> = {
+  "3501": { SBT: "R1" },
+  "5": { JTML1: "JTM1", JTML4: "JTM4" },
+};
+
 export function trackingCorridorKey(code: string, pref = "3501"): string {
-  return pref === "3501" && code === "SBT" ? "R1" : code;
+  const norm = code.trim().toUpperCase();
+  return TRACKING_ALIASES[pref]?.[norm] ?? norm;
+}
+
+export function isMergedCorridorCode(code: string, pref = "3501"): boolean {
+  return Boolean(TRACKING_ALIASES[pref]?.[code.trim().toUpperCase()]);
+}
+
+const DEFAULT_CITY_GROUPS: Record<string, string[]> = {
+  "5": ["Gerbangkertosusila", "Malang Raya"],
+};
+
+export function defaultCityGroups(pref: string): string[] {
+  return [...(DEFAULT_CITY_GROUPS[pref] ?? [])];
+}
+
+export function defaultCorridorGroup(
+  c: Pick<Corridor, "kor" | "kode" | "corridor" | "route_code" | "id" | "source_kor">,
+  pref: string,
+): string {
+  if (pref !== "5") return "";
+  const raw = (c.source_kor?.trim() || corridorCode(c as Corridor)).toUpperCase();
+  if (raw.startsWith("JTM")) return "Gerbangkertosusila";
+  if (raw.startsWith("MLG")) return "Malang Raya";
+  return "";
+}
+
+export function resolveCorridorGroup(c: Corridor, pref: string): string {
+  if (typeof c.group === "string") {
+    return c.group.trim();
+  }
+  return defaultCorridorGroup(c, pref);
+}
+
+export function mergeGroupNames(base: string[], extra: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const list of [base, extra]) {
+    for (const raw of list) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(trimmed);
+    }
+  }
+  return out;
 }
 
 export function resolveCorridorAlias(corridors: Corridor[], rawKey: string): string {
   const norm = rawKey.trim().toUpperCase();
   if (!norm) return "";
-  for (const c of corridors) {
-    if (c.source_kor && sameCorridorCode(c.source_kor.trim().toUpperCase(), norm)) {
-      return corridorCode(c);
-    }
-  }
+  const byKey = corridors.find((c) => sameCorridorCode(corridorKey(c), norm));
+  if (byKey) return corridorKey(byKey);
+  const byDisplay = corridors.filter((c) => sameCorridorCode(corridorCode(c), norm));
+  if (byDisplay.length === 1) return corridorKey(byDisplay[0]);
   return norm;
 }
 
 function parseCorridorRank(code: string): [number, number, string] {
   const rMatch = code.match(/^R(\d+)$/);
   if (rMatch) return [0, Number(rMatch[1]), code];
-  const fdMatch = code.match(/^FD(\d+)$/);
+  const fdMatch = code.match(/^FD-?(\d+)$/);
   if (fdMatch) return [1, Number(fdMatch[1]), code];
   const numMatch = code.match(/^(\d+)([A-Z]*)$/);
   if (numMatch) return [2, Number(numMatch[1]), numMatch[2] || ""];
-  const dashMatch = code.match(/^([A-Z]+)-?(\d+)$/);
-  if (dashMatch && dashMatch[1] !== "JTM") return [3, Number(dashMatch[2]), dashMatch[1]];
+  const dashMatch = code.match(/^([A-Z]+)-?(\d+)([A-Z]*)$/);
+  if (dashMatch && dashMatch[1] !== "JTM") {
+    return [3, Number(dashMatch[2]), `${dashMatch[1]}${dashMatch[3]}`];
+  }
   const jtmMatch = code.match(/^JTM(\d+)$/);
   if (jtmMatch) return [4, Number(jtmMatch[1]), code];
   return [5, 0, code];
@@ -318,7 +423,7 @@ function parseCorridorRank(code: string): [number, number, string] {
 export function extraStopRoutes(
   stop: Pick<BusStop, "sh_id" | "sh_name">,
   pref = "3501",
-): { code: string; color: string }[] {
+): ExtraStopRoute[] {
   if (pref !== "3501") return [];
   return (
     EXTRA_BY_ID[stop.sh_id] ??
@@ -360,9 +465,9 @@ export function contrastText(color: string): string {
   const full =
     hex.length === 3
       ? hex
-          .split("")
-          .map((c) => c + c)
-          .join("")
+        .split("")
+        .map((c) => c + c)
+        .join("")
       : hex;
   if (!/^[0-9a-f]{6}$/i.test(full)) return "#ffffff";
   const r = parseInt(full.slice(0, 2), 16) / 255;
@@ -405,6 +510,10 @@ export function busMatchesDirection(
 
   if (busToward === toward) return dir === "a";
   if (busToward === origin) return dir === "b";
+  if (corridor.pref === "5" && corridorCode(corridor) === "JTM4") {
+    if (busToward.includes("paciran")) return dir === "a";
+    if (busToward.includes("bunder")) return dir === "b";
+  }
 
   const scoreA = wordOverlap(busToward, toward);
   const scoreB = wordOverlap(busToward, origin);

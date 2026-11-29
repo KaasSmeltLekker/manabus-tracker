@@ -1,3 +1,4 @@
+use crate::admin::norm_code;
 use crate::crypto::AesKey;
 use crate::socket_bridge::{
     de_num, now_unix, operator_offset, room, LiveCache, RawBus, UpstreamHealth,
@@ -10,6 +11,7 @@ use rust_socketio::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use socketioxide::SocketIo;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -477,6 +479,199 @@ async fn connect_stream(
     Ok(client)
 }
 
+pub(crate) fn bts_id_for_pref(pref: &str) -> Option<&'static str> {
+    TEMANBUS_PREFS
+        .iter()
+        .find_map(|&(p, bts)| (p == pref).then_some(bts))
+}
+
+fn row_str(row: &Value, keys: &[&str]) -> String {
+    for &k in keys {
+        if let Some(s) = row.get(k).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn opt_str_field(row: &Value, keys: &[&str]) -> Option<String> {
+    let s = row_str(row, keys);
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn id_string(val: Option<&Value>) -> String {
+    match val {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+struct GroupedCorridor {
+    id: Value,
+    kor: String,
+    route_name: String,
+    origin: String,
+    toward: String,
+    jam_operasional: Option<String>,
+    color: Option<String>,
+    points_a: Option<String>,
+    points_b: Option<String>,
+}
+
+pub(crate) fn routes_to_corridors(raw: &Value, pref: &str) -> Value {
+    let rows = raw
+        .get("data")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut order: Vec<String> = Vec::new();
+    let mut grouped: HashMap<String, GroupedCorridor> = HashMap::new();
+    for row in rows {
+        let kor = row_str(row, &["kor", "kode", "corridor", "route_code"]);
+        if kor.is_empty() {
+            continue;
+        }
+        let key = norm_code(&kor);
+        if let Some(acc) = grouped.get_mut(&key) {
+            if acc.points_b.is_none() {
+                acc.points_b = opt_str_field(row, &["points", "points_b"]);
+            }
+            continue;
+        }
+        let route_id_str = id_string(row.get("route_id"));
+        let id = if !route_id_str.is_empty() {
+            Value::String(route_id_str)
+        } else {
+            let fallback = id_string(row.get("id"));
+            if fallback.is_empty() {
+                Value::Null
+            } else {
+                Value::String(fallback)
+            }
+        };
+        let route_name = row_str(row, &["route", "route_name"]);
+        grouped.insert(
+            key.clone(),
+            GroupedCorridor {
+                id,
+                kor: kor.clone(),
+                route_name: if route_name.is_empty() {
+                    kor
+                } else {
+                    route_name
+                },
+                origin: row_str(row, &["origin"]),
+                toward: row_str(row, &["toward"]),
+                jam_operasional: opt_str_field(row, &["jam_ops", "jam_operasional"]),
+                color: opt_str_field(row, &["color"]),
+                points_a: opt_str_field(row, &["points", "points_a"]),
+                points_b: opt_str_field(row, &["points_b"]),
+            },
+        );
+        order.push(key);
+    }
+    let data: Vec<Value> = order
+        .into_iter()
+        .filter_map(|key| grouped.remove(&key))
+        .map(|acc| {
+            json!({
+                "id": acc.id,
+                "kor": acc.kor,
+                "route_name": acc.route_name,
+                "origin": acc.origin,
+                "toward": acc.toward,
+                "jam_operasional": acc.jam_operasional,
+                "color": acc.color,
+                "points_a": acc.points_a,
+                "points_b": acc.points_b,
+                "pref": pref,
+            })
+        })
+        .collect();
+    json!({ "data": data })
+}
+
+pub(crate) fn route_corridor_stops(
+    routes: &Value,
+    stops: &Value,
+    kor: &str,
+    origin: &str,
+    toward: &str,
+) -> Value {
+    let target_norm = norm_code(kor);
+    let route_rows = routes
+        .get("data")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let legs: Vec<&Value> = route_rows
+        .iter()
+        .filter(|row| {
+            let code = row_str(row, &["kor", "kode", "corridor", "route_code"]);
+            !code.is_empty() && norm_code(&code) == target_norm
+        })
+        .collect();
+    let want_origin = origin.trim();
+    let want_toward = toward.trim();
+    let matched_leg = legs
+        .iter()
+        .copied()
+        .find(|row| {
+            let o = row_str(row, &["origin"]);
+            let t = row_str(row, &["toward"]);
+            o.eq_ignore_ascii_case(want_origin) && t.eq_ignore_ascii_case(want_toward)
+        })
+        .or_else(|| {
+            if want_toward.is_empty() {
+                None
+            } else {
+                legs.iter()
+                    .copied()
+                    .find(|row| row_str(row, &["toward"]).eq_ignore_ascii_case(want_toward))
+            }
+        })
+        .or_else(|| {
+            if legs.len() >= 2
+                && !want_origin.is_empty()
+                && !want_toward.is_empty()
+                && row_str(legs[0], &["origin"]).eq_ignore_ascii_case(want_toward)
+                && row_str(legs[0], &["toward"]).eq_ignore_ascii_case(want_origin)
+            {
+                Some(legs[1])
+            } else if legs.len() == 1 && want_origin.is_empty() && want_toward.is_empty() {
+                Some(legs[0])
+            } else {
+                None
+            }
+        });
+    let Some(leg) = matched_leg else {
+        return json!({ "data": [] });
+    };
+    let fleet_route_id = id_string(leg.get("id"));
+    if fleet_route_id.is_empty() {
+        return json!({ "data": [] });
+    }
+    let stop_rows = stops
+        .get("data")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let data: Vec<Value> = stop_rows
+        .iter()
+        .filter(|row| id_string(row.get("fleet_route_id")) == fleet_route_id)
+        .cloned()
+        .collect();
+    json!({ "data": data })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,5 +705,71 @@ mod tests {
         assert_eq!(bus.angle, Some(110.0));
         assert_eq!(bus.dt_server.as_deref(), Some("2026-11-29 09:28:44"));
         assert!(bus.passenger.is_none());
+    }
+
+    #[test]
+    fn converts_temanbus_routes_and_matches_leg_stops() {
+        assert_eq!(bts_id_for_pref("63"), Some("26"));
+        assert_eq!(bts_id_for_pref("3501"), None);
+
+        let routes = json!({
+            "data": [
+                {
+                    "id": "2122",
+                    "route_id": "2122",
+                    "kor": "FD-1",
+                    "color": "#22b473",
+                    "points": "abc_a",
+                    "route": "Simpang Soetta Kircon - Pasar Baru ABC",
+                    "origin": "Simpang Soetta Kiaracondong 2",
+                    "toward": "Pasar Baru ABC",
+                    "jam_ops": "04:30 - 20:00"
+                },
+                {
+                    "id": "2123",
+                    "route_id": "2123",
+                    "kor": "FD-1",
+                    "color": "#22b473",
+                    "points": "abc_b",
+                    "route": "Simpang Soetta Kircon - Pasar Baru ABC",
+                    "origin": "Pasar Baru ABC",
+                    "toward": "Simpang Soetta Kiaracondong",
+                    "jam_ops": "04:30 - 20:00"
+                }
+            ]
+        });
+        let corridors = routes_to_corridors(&routes, "63");
+        let list = corridors["data"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["kor"], "FD-1");
+        assert_eq!(list[0]["points_a"], "abc_a");
+        assert_eq!(list[0]["points_b"], "abc_b");
+        assert_eq!(list[0]["pref"], "63");
+
+        let stops = json!({
+            "data": [
+                { "sh_id": "s1", "fleet_route_id": "2122", "sh_name": "Stop A" },
+                { "sh_id": "s2", "fleet_route_id": "2123", "sh_name": "Stop B" }
+            ]
+        });
+        let leg_a = route_corridor_stops(
+            &routes,
+            &stops,
+            "FD-1",
+            "Simpang Soetta Kiaracondong 2",
+            "Pasar Baru ABC",
+        );
+        assert_eq!(leg_a["data"].as_array().unwrap().len(), 1);
+        assert_eq!(leg_a["data"][0]["sh_id"], "s1");
+
+        let leg_b = route_corridor_stops(
+            &routes,
+            &stops,
+            "FD-1",
+            "Pasar Baru ABC",
+            "Simpang Soetta Kiaracondong 2",
+        );
+        assert_eq!(leg_b["data"].as_array().unwrap().len(), 1);
+        assert_eq!(leg_b["data"][0]["sh_id"], "s2");
     }
 }

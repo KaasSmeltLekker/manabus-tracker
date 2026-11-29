@@ -20,11 +20,18 @@ import {
   corridorDisplayName,
   corridorDisplayVia,
   corridorHasTwoDirections,
+  corridorBadgeForKey,
+  corridorKey,
+  defaultCityGroups,
+  defaultCorridorGroup,
   findCorridorByCode,
   formatStopLabel,
+  isMergedCorridorCode,
   lookupCorridorValue,
+  mergeGroupNames,
   normalizeColor,
   resolveCorridorAlias,
+  resolveCorridorGroup,
   sameCorridorCode,
   trackingCorridorKey,
   wordOverlap,
@@ -45,13 +52,21 @@ export {
   corridorDisplayName,
   corridorDisplayVia,
   corridorHasTwoDirections,
+  corridorBadgeForKey,
+  corridorKey,
+  defaultCityGroups,
+  defaultCorridorGroup,
   extraStopRoutes,
+  findCorridorByCode,
   formatIdleAge,
   formatOperatingHours,
   formatStopLabel,
+  isMergedCorridorCode,
   lookupCorridorValue,
+  mergeGroupNames,
   normalizeColor,
   resolveCorridorAlias,
+  resolveCorridorGroup,
   sameCorridorCode,
   trackingCorridorKey,
 } from "./transitHelpers";
@@ -91,6 +106,18 @@ const TERMINAL_JOYOBOYO_FD6: BusStop = {
   corridorColors: ["#7cb9c9", "#3500f5", "#da622e", "#ca2fc5", "#f72626"],
   color: "#da622e",
   toward: "Terminal Joyoboyo",
+};
+
+const TERMINAL_MAJALAYA_K6: BusStop = {
+  sh_id: "0040630",
+  sh_name: "Terminal Majalaya",
+  lat: -7.047867,
+  lng: 107.7602,
+  kor: "K6",
+  corridors: ["K6"],
+  corridorColors: ["#f04b23"],
+  color: "#f04b23",
+  toward: "Terminal Majalaya",
 };
 
 const APARTEMEN_PUNCAK_KERTAJAYA_A_FD11: BusStop = {
@@ -219,6 +246,20 @@ function normalizeLegStops(
   stops: BusStop[],
   pref = "3501",
 ): BusStop[] {
+  if (pref === "63") {
+    const normCode = code.trim().toUpperCase();
+    if (normCode === "K6" && dir === "a") {
+      const last = stops[stops.length - 1];
+      if (!last || last.sh_id !== TERMINAL_MAJALAYA_K6.sh_id) {
+        const existing = stops.find((s) => s.sh_id === TERMINAL_MAJALAYA_K6.sh_id);
+        const rest = existing
+          ? stops.filter((s) => s.sh_id !== TERMINAL_MAJALAYA_K6.sh_id)
+          : stops;
+        return [...rest, existing ?? TERMINAL_MAJALAYA_K6];
+      }
+    }
+    return stops;
+  }
   if (pref !== "3501") return stops;
   const normCode = /^\d+$/.test(code) ? `FD${code}` : code;
   if (normCode === "FD4" && dir === "a") {
@@ -450,30 +491,33 @@ function normalizeStopRow(
   const corridorColors: string[] = [];
   for (let i = 0; i < rawCodes.length; i++) {
     const code = rawCodes[i];
-    if (!code || (isSurabaya && code === "SBT")) continue;
+    if (!code || isMergedCorridorCode(code, pref)) continue;
     corridors.push(code);
     corridorColors.push(
       rawColors[i] ?? normalizeColor(r.color) ?? fallbackColor ?? "#64748b",
     );
   }
   if (corridors.length === 0) {
-    if (!fallbackKor || (isSurabaya && fallbackKor === "SBT")) return null;
+    if (!fallbackKor || isMergedCorridorCode(fallbackKor, pref)) return null;
     corridors.push(fallbackKor);
     corridorColors.push(fallbackColor ?? "#64748b");
   }
 
   const rawKor = String(r.kor ?? fallbackKor ?? "").trim().toUpperCase();
-  const r1Idx = isSurabaya ? corridors.indexOf("R1") : -1;
+  const mappedKor = rawKor ? trackingCorridorKey(rawKor, pref) : "";
+  const preferredIdx = isSurabaya ? corridors.indexOf("R1") : -1;
   const kor =
-    !rawKor || (isSurabaya && rawKor === "SBT")
-      ? r1Idx >= 0
+    !rawKor || isMergedCorridorCode(rawKor, pref)
+      ? preferredIdx >= 0
         ? "R1"
-        : corridors[0]
+        : corridors.includes(mappedKor)
+          ? mappedKor
+          : corridors[0]
       : rawKor;
   const korIdx = corridors.indexOf(kor);
   const color =
     (korIdx >= 0 ? corridorColors[korIdx] : undefined) ??
-    (isSurabaya && rawKor === "SBT" ? corridorColors[0] : normalizeColor(r.color)) ??
+    (isMergedCorridorCode(rawKor, pref) ? corridorColors[0] : normalizeColor(r.color)) ??
     corridorColors[0] ??
     fallbackColor ??
     "#64748b";
@@ -497,6 +541,7 @@ function normalizeStopRow(
     corridorColors,
     color,
     toward: formatStopLabel(String(r.toward ?? "").trim()),
+    bold: Boolean(r.bold),
   });
 }
 
@@ -557,6 +602,7 @@ function geolocationErrorMessage(code: number): string {
 
 interface CitySnapshot {
   corridors: Corridor[];
+  corridorGroups: string[];
   stops: BusStop[];
   legStops: Record<string, BusStop[]>;
 }
@@ -564,6 +610,7 @@ interface CitySnapshot {
 interface StoredCityPayload {
   savedAt: number;
   corridors: Corridor[];
+  corridorGroups?: string[];
   stops: BusStop[];
 }
 
@@ -575,7 +622,7 @@ const prefetchingCities = new Set<string>();
 
 function readStoredCity(
   pref: string,
-): { corridors: Corridor[]; stops: BusStop[] } | null {
+): { corridors: Corridor[]; corridorGroups: string[]; stops: BusStop[] } | null {
   if (typeof localStorage === "undefined") return null;
   try {
     const raw = localStorage.getItem(`${CITY_STORAGE_PREFIX}${pref}`);
@@ -597,6 +644,9 @@ function readStoredCity(
     ) {
       return {
         corridors: parsed.corridors.map((c) => markRaw(c)),
+        corridorGroups: Array.isArray(parsed.corridorGroups)
+          ? parsed.corridorGroups.map((g) => String(g ?? "").trim()).filter(Boolean)
+          : [],
         stops: parsed.stops.map((s) => markRaw(s)),
       };
     }
@@ -605,7 +655,12 @@ function readStoredCity(
   return null;
 }
 
-function writeStoredCity(pref: string, corridors: Corridor[], stops: BusStop[]): void {
+function writeStoredCity(
+  pref: string,
+  corridors: Corridor[],
+  stops: BusStop[],
+  corridorGroups: string[] = [],
+): void {
   if (typeof localStorage === "undefined" || corridors.length === 0 || stops.length === 0) {
     return;
   }
@@ -613,6 +668,7 @@ function writeStoredCity(pref: string, corridors: Corridor[], stops: BusStop[]):
     const payload: StoredCityPayload = {
       savedAt: Date.now(),
       corridors,
+      corridorGroups,
       stops,
     };
     localStorage.setItem(`${CITY_STORAGE_PREFIX}${pref}`, JSON.stringify(payload));
@@ -636,6 +692,7 @@ function inCodeSets(
 
 function sameStopIdentity(a: BusStop, b: BusStop): boolean {
   if (a.sh_id === b.sh_id) return true;
+  if (a.sh_id.startsWith("custom-") || b.sh_id.startsWith("custom-")) return false;
   return (
     a.sh_name.trim().toLowerCase() === b.sh_name.trim().toLowerCase() &&
     a.lat.toFixed(3) === b.lat.toFixed(3) &&
@@ -643,7 +700,13 @@ function sameStopIdentity(a: BusStop, b: BusStop): boolean {
   );
 }
 
-function mergeCombinedStops(legA: BusStop[], legB: BusStop[], extras: BusStop[]): BusStop[] {
+function mergeCombinedStops(
+  legA: BusStop[],
+  legB: BusStop[],
+  extras: BusStop[],
+  customA = false,
+  customB = false,
+): BusStop[] {
   const dedupeLeg = (list: BusStop[]): BusStop[] => {
     const res: BusStop[] = [];
     for (const stop of list) {
@@ -655,13 +718,15 @@ function mergeCombinedStops(legA: BusStop[], legB: BusStop[], extras: BusStop[])
     return res;
   };
 
-  const cleanA = dedupeLeg(legA);
-  const cleanB = dedupeLeg(legB);
+  const cleanA = customA ? [...legA] : dedupeLeg(legA);
+  const cleanB = customB ? [...legB] : dedupeLeg(legB);
   const out: BusStop[] = [...cleanA];
 
   if (cleanB.length > 0) {
     const startIdx =
-      out.length > 0 && sameStopIdentity(out[out.length - 1], cleanB[0]) ? 1 : 0;
+      !customA && !customB && out.length > 0 && sameStopIdentity(out[out.length - 1], cleanB[0])
+        ? 1
+        : 0;
     for (let i = startIdx; i < cleanB.length; i++) {
       out.push(cleanB[i]);
     }
@@ -674,7 +739,8 @@ function mergeCombinedStops(legA: BusStop[], legB: BusStop[], extras: BusStop[])
     );
     for (const stop of extras) {
       const nameKey = `${stop.sh_name.trim().toLowerCase()}|${stop.lat.toFixed(3)},${stop.lng.toFixed(3)}`;
-      if (outIds.has(stop.sh_id) || outNameCoords.has(nameKey)) continue;
+      if (outIds.has(stop.sh_id)) continue;
+      if (!stop.sh_id.startsWith("custom-") && outNameCoords.has(nameKey)) continue;
       outIds.add(stop.sh_id);
       outNameCoords.add(nameKey);
       out.push(stop);
@@ -689,8 +755,10 @@ export const useBusStore = defineStore("buses", {
     buses: {} as Record<string, Bus>,
     busesVersion: 0,
     corridors: [] as Corridor[],
+    corridorGroups: [] as string[],
     stops: [] as BusStop[],
     legStops: {} as Record<string, BusStop[]>,
+    customOrderLegs: {} as Record<string, boolean>,
     loadingLegs: {} as Record<string, boolean>,
     loadingCorridors: false,
     loadedPref: null as string | null,
@@ -744,7 +812,7 @@ export const useBusStore = defineStore("buses", {
     },
     visibleCorridors: (s): Corridor[] =>
       s.corridors
-        .filter((c) => !(s.pref === "3501" && corridorCode(c) === "SBT"))
+        .filter((c) => !isMergedCorridorCode(corridorCode(c), s.pref))
         .sort((a, b) => {
           const oa = typeof a.sort_order === "number" ? a.sort_order : Number.MAX_SAFE_INTEGER;
           const ob = typeof b.sort_order === "number" ? b.sort_order : Number.MAX_SAFE_INTEGER;
@@ -756,15 +824,15 @@ export const useBusStore = defineStore("buses", {
       for (const c of s.corridors) {
         const color = normalizeColor(c.color);
         if (!color) continue;
+        const key = corridorKey(c);
+        if (key) {
+          map[key] = color;
+          map[compactCode(key)] = color;
+        }
         const normalized = corridorCode(c);
-        if (normalized) {
+        if (normalized && !(normalized in map)) {
           map[normalized] = color;
           map[compactCode(normalized)] = color;
-        }
-        const sourceKor = c.source_kor?.trim().toUpperCase();
-        if (sourceKor) {
-          map[sourceKor] = color;
-          map[compactCode(sourceKor)] = color;
         }
         const idKey = c.id?.trim().toUpperCase();
         if (idKey && !(idKey in map)) {
@@ -855,10 +923,14 @@ export const useBusStore = defineStore("buses", {
       }
       const target = s.selectedCorridor;
       const corridor = findCorridorByCode(s.corridors, target);
+      const displayCode = corridor ? corridorCode(corridor) : "";
+      const hasUniqueDisplay =
+        Boolean(displayCode) &&
+        s.corridors.filter((c) => sameCorridorCode(corridorCode(c), displayCode)).length === 1;
+      const matchCode = (raw: string) =>
+        sameCorridorCode(raw, target) || (hasUniqueDisplay && sameCorridorCode(raw, displayCode));
       const corridorStops = s.stops.filter(
-        (stop) =>
-          sameCorridorCode(stop.kor, target) ||
-          stop.corridors.some((code) => sameCorridorCode(code, target)),
+        (stop) => matchCode(stop.kor) || stop.corridors.some((code) => matchCode(code)),
       );
       const cachedA = s.legStops[`${target}|a`];
       const legA =
@@ -882,6 +954,11 @@ export const useBusStore = defineStore("buses", {
               s.pref,
             )
         : [];
+      const customA = Boolean(s.customOrderLegs[`${target}|a`]);
+      const customB = Boolean(s.customOrderLegs[`${target}|b`]);
+      if (customA && (!twoDir || customB)) {
+        return mergeCombinedStops(legA, legB, [], customA, customB);
+      }
       const existingIds = new Set<string>();
       for (const st of legA) existingIds.add(st.sh_id);
       for (const st of legB) existingIds.add(st.sh_id);
@@ -894,39 +971,47 @@ export const useBusStore = defineStore("buses", {
         const lineB = twoDir ? corridorLegPoints(corridor, "b") : [];
         for (const stop of missing) {
           if (!twoDir) {
-            extraA.push(stop);
+            if (!customA) extraA.push(stop);
             continue;
           }
           const forced = resolveStopDirectionForCorridor(stop, corridor);
           if (forced === "a") {
-            extraA.push(stop);
+            if (!customA) extraA.push(stop);
           } else if (forced === "b") {
-            extraB.push(stop);
+            if (!customB) extraB.push(stop);
           } else if (lineA.length >= 2 && lineB.length >= 2) {
             const dA = projectStopToLine(stop.lat, stop.lng, lineA).dist;
             const dB = projectStopToLine(stop.lat, stop.lng, lineB).dist;
-            if (dA <= dB) extraA.push(stop);
-            else extraB.push(stop);
-          } else {
+            if (dA <= dB) {
+              if (!customA) extraA.push(stop);
+            } else if (!customB) {
+              extraB.push(stop);
+            }
+          } else if (!customA && !customB) {
             unassigned.push(stop);
           }
         }
-        const finalLegA = insertStopsAlongPolyline(legA, extraA, corridor, "a");
+        const finalLegA = customA ? legA : insertStopsAlongPolyline(legA, extraA, corridor, "a");
         const finalLegB = twoDir
-          ? insertStopsAlongPolyline(legB, extraB, corridor, "b")
+          ? customB
+            ? legB
+            : insertStopsAlongPolyline(legB, extraB, corridor, "b")
           : [];
-        return mergeCombinedStops(finalLegA, finalLegB, unassigned);
+        return mergeCombinedStops(finalLegA, finalLegB, unassigned, customA, customB);
       }
       if (missing.length > 0) {
-        return mergeCombinedStops(legA, legB, missing);
+        return mergeCombinedStops(legA, legB, missing, customA, customB);
       }
-      return mergeCombinedStops(legA, legB, []);
+      return mergeCombinedStops(legA, legB, [], customA, customB);
     },
     corridorLines: (s): CorridorLine[] => {
       const lines: CorridorLine[] = [];
       for (const c of s.corridors) {
-        const code = corridorCode(c);
-        if (s.pref === "3501" && code === "SBT") continue;
+        const code = corridorKey(c);
+        const displayCode = corridorCode(c);
+        if (isMergedCorridorCode(code, s.pref) || isMergedCorridorCode(displayCode, s.pref)) {
+          continue;
+        }
         const segments = [corridorLegPoints(c, "a"), corridorLegPoints(c, "b")].filter(
           (seg) => seg.length >= 2,
         );
@@ -974,10 +1059,11 @@ export const useBusStore = defineStore("buses", {
       if (this.corridors.length > 0 && this.stops.length > 0) {
         cityCache.set(pref, {
           corridors: this.corridors,
+          corridorGroups: this.corridorGroups,
           stops: this.stops,
           legStops: this.legStops,
         });
-        writeStoredCity(pref, this.corridors, this.stops);
+        writeStoredCity(pref, this.corridors, this.stops, this.corridorGroups);
       }
     },
 
@@ -1007,6 +1093,9 @@ export const useBusStore = defineStore("buses", {
         }
         const rows = json.data as Corridor[];
         this.corridors = rows.map((c) => markRaw({ ...c, pref: c.pref || targetPref }));
+        this.corridorGroups = Array.isArray(json?.corridor_groups)
+          ? (json.corridor_groups as unknown[]).map((g) => String(g ?? "").trim()).filter(Boolean)
+          : [];
         this.loadError = null;
         this.syncCityCache(targetPref);
         if (this.selectedCorridor) {
@@ -1104,6 +1193,7 @@ export const useBusStore = defineStore("buses", {
       }
       if (this.pref === pref) {
         this.legStops = {};
+        this.customOrderLegs = {};
         this.loadedPref = pref;
         await Promise.all([this.fetchCorridors(), this.fetchStops(), this.fetchSiteConfig(pref)]);
       } else {
@@ -1131,7 +1221,7 @@ export const useBusStore = defineStore("buses", {
       try {
         const params = new URLSearchParams({
           pref: targetPref,
-          kor: corridor.kor ?? code,
+          kor: corridorKey(corridor),
           origin: wantOrigin,
           toward: wantToward,
         });
@@ -1141,6 +1231,19 @@ export const useBusStore = defineStore("buses", {
         if (this.pref !== targetPref) return;
         const rows = (json.data ?? []) as RawStop[];
         if (!Array.isArray(rows) || rows.length === 0) return;
+        if (json.custom_order === true) {
+          const customStops: BusStop[] = [];
+          for (const r of rows) {
+            const stop = normalizeStopRow(r, targetPref, code, fallbackColor);
+            if (stop) customStops.push(stop);
+          }
+          if (customStops.length > 0 && this.pref === targetPref) {
+            this.customOrderLegs[key] = true;
+            this.legStops[key] = customStops;
+          }
+          return;
+        }
+        this.customOrderLegs[key] = false;
         const baseStops: BusStop[] = [];
         const injectedStops: BusStop[] = [];
         for (const r of rows) {
@@ -1186,7 +1289,7 @@ export const useBusStore = defineStore("buses", {
         this.selectedCorridor = null;
         return;
       }
-      const norm = code.trim().toUpperCase();
+      const norm = resolveCorridorAlias(this.corridors, code.trim().toUpperCase());
       this.selectedCorridor = this.selectedCorridor === norm ? null : norm;
     },
 
@@ -1195,7 +1298,8 @@ export const useBusStore = defineStore("buses", {
         this.selectedCorridor = null;
         return;
       }
-      const norm = trackingCorridorKey(code.trim().toUpperCase(), this.pref) || null;
+      const tracked = trackingCorridorKey(code.trim().toUpperCase(), this.pref);
+      const norm = (tracked ? resolveCorridorAlias(this.corridors, tracked) : "") || null;
       if (this.selectedCorridor !== norm) {
         this.selectedCorridor = norm;
       }
@@ -1301,6 +1405,7 @@ export const useBusStore = defineStore("buses", {
         if (stored) {
           cityCache.set(pref, {
             corridors: stored.corridors,
+            corridorGroups: stored.corridorGroups,
             stops: stored.stops,
             legStops: {},
           });
@@ -1323,11 +1428,15 @@ export const useBusStore = defineStore("buses", {
             return;
           }
           const corridors = cRows.map((c) => markRaw({ ...c, pref: c.pref || pref }));
+          const corridorGroups = Array.isArray(cJson?.corridor_groups)
+            ? (cJson.corridor_groups as unknown[]).map((g) => String(g ?? "").trim()).filter(Boolean)
+            : [];
           const stops = buildNormalizedStops(sRows, pref);
-          cityCache.set(pref, { corridors, stops, legStops: {} });
-          writeStoredCity(pref, corridors, stops);
+          cityCache.set(pref, { corridors, corridorGroups, stops, legStops: {} });
+          writeStoredCity(pref, corridors, stops, corridorGroups);
           if (this.pref === pref && (this.corridors.length === 0 || this.stops.length === 0)) {
             this.corridors = corridors;
+            this.corridorGroups = corridorGroups;
             this.stops = stops;
             this.loadingCorridors = false;
             this.loadedPref = pref;
@@ -1344,6 +1453,7 @@ export const useBusStore = defineStore("buses", {
         if (this.corridors.length > 0 && this.stops.length > 0) {
           cityCache.set(this.pref, {
             corridors: this.corridors,
+            corridorGroups: this.corridorGroups,
             stops: this.stops,
             legStops: this.legStops,
           });
@@ -1361,6 +1471,7 @@ export const useBusStore = defineStore("buses", {
         const memCached = cityCache.get(pref);
         if (memCached) {
           this.corridors = memCached.corridors;
+          this.corridorGroups = memCached.corridorGroups;
           this.stops = memCached.stops;
           this.legStops = memCached.legStops;
           this.loadingCorridors = false;
@@ -1371,8 +1482,10 @@ export const useBusStore = defineStore("buses", {
           return;
         }
         this.corridors = [];
+        this.corridorGroups = [];
         this.stops = [];
         this.legStops = {};
+        this.customOrderLegs = {};
       }
       if (this.siteConfigPref !== pref) {
         void this.fetchSiteConfig(pref);
@@ -1381,10 +1494,12 @@ export const useBusStore = defineStore("buses", {
         const stored = readStoredCity(pref);
         if (stored) {
           this.corridors = stored.corridors;
+          this.corridorGroups = stored.corridorGroups;
           this.stops = stored.stops;
           this.loadingCorridors = false;
           cityCache.set(pref, {
             corridors: stored.corridors,
+            corridorGroups: stored.corridorGroups,
             stops: stored.stops,
             legStops: this.legStops,
           });

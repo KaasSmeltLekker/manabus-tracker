@@ -8,6 +8,17 @@ const FOLDER_PREF: Record<string, string> = {
   yogyakarta: "1",
   yk: "1",
   "1": "1",
+  bandung: "63",
+  bd: "63",
+  bdg: "63",
+  "63": "63",
+  jatim: "5",
+  jtm: "5",
+  "5": "5",
+  bali: "15",
+  bl: "15",
+  bal: "15",
+  "15": "15",
 };
 
 const rawFiles = import.meta.glob("./customRoutes/*/*.geojson", {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref, watch } from "vue";
 import { apiUrl } from "../config";
 import { goHome } from "../router";
 import {
@@ -9,6 +9,10 @@ import {
   contrastText,
   corridorBadgeLabel,
   corridorDisplayVia,
+  defaultCityGroups,
+  defaultCorridorGroup,
+  isMergedCorridorCode,
+  mergeGroupNames,
   normalizeColor,
   useBusStore,
 } from "../stores/buses";
@@ -36,6 +40,7 @@ interface RawCorridorRow {
   pref?: string;
   points_a?: string | null;
   points_b?: string | null;
+  group?: string | null;
 }
 
 interface RawStopRow {
@@ -48,6 +53,7 @@ interface RawStopRow {
   color_koridor?: string;
   color?: string;
   toward?: string;
+  bold?: boolean;
 }
 
 interface CustomBusRow {
@@ -67,6 +73,9 @@ interface CityOverrides {
   added_corridors: RawCorridorRow[];
   removed_corridors: string[];
   corridor_order: string[];
+  corridor_groups: string[];
+  leg_stop_orders: Record<string, string[]>;
+  bold_stops: string[];
   added_stops: RawStopRow[];
   removed_stops: string[];
   added_buses: CustomBusRow[];
@@ -85,6 +94,7 @@ interface CorridorEntry {
   color: string;
   pointsA: string;
   pointsB: string;
+  group: string;
   isUpstream: boolean;
   isCustom: boolean;
   isHidden: boolean;
@@ -102,6 +112,7 @@ interface StopEntry {
   isUpstream: boolean;
   isCustom: boolean;
   isHidden: boolean;
+  bold: boolean;
 }
 
 const SESSION_KEY = "ndibise-admin-key";
@@ -118,7 +129,25 @@ const checkingAuth = ref(true);
 const authError = ref("");
 const resetModalScope = ref<"all" | "routes" | "stops" | "buses" | null>(null);
 
-const selectedPref = ref<"3501" | "1">("3501");
+type AdminPref = "3501" | "1" | "63" | "5" | "15";
+
+const ADMIN_CITIES: { pref: AdminPref; label: string; short: string; cls: string }[] = [
+  { pref: "3501", label: "Kota Surabaya", short: "SB", cls: "sb" },
+  { pref: "1", label: "Yogyakarta", short: "YK", cls: "yk" },
+  { pref: "63", label: "Bandung", short: "BD", cls: "bd" },
+  { pref: "5", label: "Jawa Timur", short: "JTM", cls: "jtm" },
+  { pref: "15", label: "Bali", short: "DK", cls: "bl" },
+];
+
+function adminCityLabel(pref: AdminPref): string {
+  return ADMIN_CITIES.find((c) => c.pref === pref)?.label ?? "Kota Surabaya";
+}
+
+function adminCityShort(pref: AdminPref): string {
+  return ADMIN_CITIES.find((c) => c.pref === pref)?.short ?? "SB";
+}
+
+const selectedPref = ref<AdminPref>("3501");
 const activeTab = ref<"routes" | "stops" | "buses" | "site">("routes");
 const loadingState = ref(false);
 const busyAction = ref(false);
@@ -130,12 +159,20 @@ const overrides = ref<CityOverrides>({
   added_corridors: [],
   removed_corridors: [],
   corridor_order: [],
+  corridor_groups: [],
+  leg_stop_orders: {},
+  bold_stops: [],
   added_stops: [],
   removed_stops: [],
   added_buses: [],
 });
 
 const routeSearch = ref("");
+const newHierarchyInput = ref("");
+const modalLegRows = ref<StopEntry[]>([]);
+const modalLegLoading = ref(false);
+const draggingStopIdx = ref<number | null>(null);
+const dragOverStopIdx = ref<number | null>(null);
 const draggingCode = ref<string | null>(null);
 const dragOverCode = ref<string | null>(null);
 const stopSearch = ref("");
@@ -160,6 +197,8 @@ const routeForm = reactive({
   jam_operasional: "05:30 - 21:00",
   points_a: "",
   points_b: "",
+  group: "",
+  newGroupName: "",
 });
 const polyErrorA = ref("");
 const polyErrorB = ref("");
@@ -172,6 +211,8 @@ const stopForm = reactive({
   lngText: "",
   corridorsText: "",
   toward: "",
+  bold: false,
+  initialBold: false,
 });
 
 const busFormOpen = ref(false);
@@ -404,7 +445,7 @@ async function saveCityPopup() {
     popupForm.title = saved.title;
     popupForm.text = saved.text;
     popupForm.image_url = saved.image_url;
-    const cityName = selectedPref.value === "1" ? "Yogyakarta" : "Kota Surabaya";
+    const cityName = adminCityLabel(selectedPref.value);
     showNotice("ok", `Popup ${cityName} berhasil disimpan.`);
     await store.invalidateCity(selectedPref.value);
   } finally {
@@ -432,7 +473,7 @@ async function saveMenuLinks() {
     }
     syncSiteForms(json.menu_links, overrides.value.welcome_popup);
     showNotice("ok", "Tombol menu hamburger berhasil disimpan.");
-    await Promise.all([store.invalidateCity("3501"), store.invalidateCity("1")]);
+    await Promise.all(ADMIN_CITIES.map((c) => store.invalidateCity(c.pref)));
   } finally {
     busyAction.value = false;
   }
@@ -468,6 +509,9 @@ async function loadAdminState() {
       added_corridors: json.overrides?.added_corridors ?? [],
       removed_corridors: json.overrides?.removed_corridors ?? [],
       corridor_order: json.overrides?.corridor_order ?? [],
+      corridor_groups: json.overrides?.corridor_groups ?? [],
+      leg_stop_orders: json.overrides?.leg_stop_orders ?? {},
+      bold_stops: json.overrides?.bold_stops ?? [],
       added_stops: json.overrides?.added_stops ?? [],
       removed_stops: json.overrides?.removed_stops ?? [],
       added_buses: json.overrides?.added_buses ?? [],
@@ -555,7 +599,7 @@ function lockPanel(msg = "") {
   }
 }
 
-async function switchCity(pref: "3501" | "1") {
+async function switchCity(pref: AdminPref) {
   if (selectedPref.value === pref) return;
   selectedPref.value = pref;
   notice.value = null;
@@ -565,6 +609,8 @@ async function switchCity(pref: "3501" | "1") {
   busFormOpen.value = false;
   selectedStopRoute.value = "";
   attachStopQuery.value = "";
+  newHierarchyInput.value = "";
+  modalLegRows.value = [];
   stopLimit.value = 60;
   await loadAdminState();
 }
@@ -582,7 +628,7 @@ const routeEntries = computed<CorridorEntry[]>(() => {
 
   for (const row of upstreamCorridors.value) {
     const origCode = rawRowCode(row);
-    if (!origCode || (selectedPref.value === "3501" && origCode === "SBT") || seen.has(origCode)) {
+    if (!origCode || isMergedCorridorCode(origCode, selectedPref.value) || seen.has(origCode)) {
       continue;
     }
     seen.add(origCode);
@@ -611,6 +657,17 @@ const routeEntries = computed<CorridorEntry[]>(() => {
       color: normalizeColor(active.color) ?? normalizeColor(row.color) ?? "#0284c7",
       pointsA: String(custom?.points_a || row.points_a || ""),
       pointsB: String(custom?.points_b || row.points_b || ""),
+      group:
+        typeof custom?.group === "string"
+          ? custom.group.trim()
+          : defaultCorridorGroup(
+              {
+                id: active.id,
+                kor: origCode,
+                source_kor: origCode,
+              },
+              selectedPref.value,
+            ),
       isUpstream: true,
       isCustom: Boolean(custom),
       isHidden: hiddenSet.has(origCode),
@@ -634,6 +691,7 @@ const routeEntries = computed<CorridorEntry[]>(() => {
       color: normalizeColor(c.color) ?? "#0284c7",
       pointsA: String(c.points_a ?? ""),
       pointsB: String(c.points_b ?? ""),
+      group: String(c.group ?? "").trim(),
       isUpstream: false,
       isCustom: true,
       isHidden: false,
@@ -647,8 +705,8 @@ const routeEntries = computed<CorridorEntry[]>(() => {
   });
 
   out.sort((a, b) => {
-    const ra = orderRanks.get(a.code) ?? orderRanks.get(a.sourceCode) ?? Number.MAX_SAFE_INTEGER;
-    const rb = orderRanks.get(b.code) ?? orderRanks.get(b.sourceCode) ?? Number.MAX_SAFE_INTEGER;
+    const ra = orderRanks.get(a.sourceCode) ?? orderRanks.get(a.code) ?? Number.MAX_SAFE_INTEGER;
+    const rb = orderRanks.get(b.sourceCode) ?? orderRanks.get(b.code) ?? Number.MAX_SAFE_INTEGER;
     if (ra !== rb) return ra - rb;
     return compareCorridorCodes(a.code, b.code);
   });
@@ -678,17 +736,26 @@ const filteredRoutes = computed(() => {
 
 const stopEntries = computed<StopEntry[]>(() => {
   const hiddenSet = new Set(overrides.value.removed_stops.map((id) => String(id).trim()));
+  const boldSet = new Set((overrides.value.bold_stops ?? []).map((id) => String(id).trim()));
   const customMap = new Map<string, RawStopRow>();
   for (const s of overrides.value.added_stops) {
     const id = String(s.sh_id ?? "").trim();
     if (id) customMap.set(id, s);
   }
+  const targetCounts = new Map<string, number>();
+  for (const r of routeEntries.value) {
+    const key = normCode(r.code);
+    if (key) targetCounts.set(key, (targetCounts.get(key) ?? 0) + 1);
+  }
   const renameMap = new Map<string, string>();
   const colorByCode = new Map<string, string>();
   for (const r of routeEntries.value) {
-    colorByCode.set(normCode(r.code), r.color);
-    if (r.sourceCode !== r.code) {
-      renameMap.set(normCode(r.sourceCode), r.code);
+    const srcKey = normCode(r.sourceCode);
+    const dispKey = normCode(r.code);
+    if (srcKey) colorByCode.set(srcKey, r.color);
+    if (dispKey && !colorByCode.has(dispKey)) colorByCode.set(dispKey, r.color);
+    if (r.sourceCode !== r.code && (targetCounts.get(dispKey) ?? 0) <= 1) {
+      renameMap.set(srcKey, r.code);
     }
   }
   const seen = new Set<string>();
@@ -707,7 +774,7 @@ const stopEntries = computed<StopEntry[]>(() => {
     const rawCodes = String(row.in_koridor || row.kor || "")
       .split(/[|,]/)
       .map((x) => x.trim().toUpperCase())
-      .filter((x) => x && !(selectedPref.value === "3501" && x === "SBT"));
+      .filter((x) => x && !isMergedCorridorCode(x, selectedPref.value));
     const codes: string[] = [];
     for (const raw of rawCodes) {
       const mapped = renameMap.get(normCode(raw)) ?? raw;
@@ -735,6 +802,7 @@ const stopEntries = computed<StopEntry[]>(() => {
       isUpstream,
       isCustom,
       isHidden,
+      bold: boldSet.has(id) || Boolean(row.bold),
     };
   };
 
@@ -788,9 +856,22 @@ function stopMatchesRouteDir(
 
 const filteredStops = computed(() => {
   const targetRoute = normCode(selectedStopRoute.value);
+  const selectedEntry = targetRoute
+    ? routeEntries.value.find(
+        (r) => normCode(r.sourceCode) === targetRoute || normCode(r.code) === targetRoute,
+      )
+    : undefined;
+  const altCode =
+    selectedEntry &&
+    routeEntries.value.filter((r) => normCode(r.code) === normCode(selectedEntry.code)).length <= 1
+      ? normCode(selectedEntry.code)
+      : "";
   const q = stopSearch.value.trim().toLowerCase();
   return stopEntries.value.filter((s) => {
-    if (targetRoute && !s.codes.some((c) => normCode(c) === targetRoute)) {
+    if (
+      targetRoute &&
+      !s.codes.some((c) => normCode(c) === targetRoute || (altCode && normCode(c) === altCode))
+    ) {
       return false;
     }
     if (!q) return true;
@@ -803,21 +884,73 @@ const filteredStops = computed(() => {
   });
 });
 
-const activeModalRouteCode = computed(() =>
-  normCode(
-    routeFormOpen.value
-      ? routeForm.kor
-      : routeStopsModalCode.value
-        ? routeStopsModalCode.value
-        : selectedStopRoute.value,
-  ),
-);
+interface ActiveLegContext {
+  sourceCode: string;
+  displayCode: string;
+  origin: string;
+  toward: string;
+  pointsA: string;
+  pointsB: string;
+  color: string;
+}
 
 const routeStopsModalEntry = computed<CorridorEntry | null>(() => {
   const code = normCode(routeStopsModalCode.value);
   if (!code) return null;
-  return routeEntries.value.find((r) => normCode(r.code) === code) ?? null;
+  return (
+    routeEntries.value.find((r) => normCode(r.sourceCode) === code) ??
+    routeEntries.value.find((r) => normCode(r.code) === code) ??
+    null
+  );
 });
+
+const activeLegContext = computed<ActiveLegContext | null>(() => {
+  const modalEntry = routeStopsModalEntry.value;
+  if (modalEntry) {
+    return {
+      sourceCode: modalEntry.sourceCode,
+      displayCode: modalEntry.code,
+      origin: modalEntry.origin,
+      toward: modalEntry.toward,
+      pointsA: modalEntry.pointsA,
+      pointsB: modalEntry.pointsB,
+      color: modalEntry.color,
+    };
+  }
+  if (routeFormOpen.value) {
+    const displayCode = normCode(routeForm.kor);
+    if (!displayCode) return null;
+    const sourceCode = normCode(routeForm.source_kor) || displayCode;
+    return {
+      sourceCode,
+      displayCode,
+      origin: routeForm.origin.trim(),
+      toward: routeForm.toward.trim(),
+      pointsA: resolvePolylineField(routeForm.points_a).encoded,
+      pointsB: resolvePolylineField(routeForm.points_b).encoded,
+      color: routeForm.color.trim() || "#0284c7",
+    };
+  }
+  return null;
+});
+
+const allowActiveDisplayCode = computed(() => {
+  const ctx = activeLegContext.value;
+  if (!ctx) return false;
+  return routeEntries.value.filter((r) => normCode(r.code) === ctx.displayCode).length <= 1;
+});
+
+function stopServesActiveLeg(stop: StopEntry): boolean {
+  const ctx = activeLegContext.value;
+  if (!ctx) return false;
+  const src = normCode(ctx.sourceCode);
+  const disp = normCode(ctx.displayCode);
+  const allowDisp = allowActiveDisplayCode.value;
+  return stop.codes.some((c) => {
+    const nc = normCode(c);
+    return nc === src || (allowDisp && nc === disp);
+  });
+}
 
 const stopFormCodes = computed(() =>
   stopForm.corridorsText
@@ -846,59 +979,68 @@ const activeRouteDirDestination = computed(() =>
   routeEditDir.value === "a" ? activeRouteDirToward.value : activeRouteDirOrigin.value,
 );
 
-const routeFormStops = computed(() => {
-  const code = normCode(routeForm.kor);
-  if (!code) return [];
-  const polyA = resolvePolylineField(routeForm.points_a).encoded;
-  const polyB = resolvePolylineField(routeForm.points_b).encoded;
-  return stopEntries.value.filter(
-    (s) =>
-      !s.isHidden &&
-      s.codes.some((c) => normCode(c) === code) &&
-      stopMatchesRouteDir(
-        s,
-        routeForm.origin,
-        routeForm.toward,
-        polyA,
-        polyB,
-        routeEditDir.value,
-      ),
-  );
+const routeStopsModalList = computed(() => {
+  const boldSet = new Set((overrides.value.bold_stops ?? []).map((id) => String(id).trim()));
+  if (modalLegRows.value.length > 0) {
+    return modalLegRows.value.map((s) => ({
+      ...s,
+      bold: boldSet.has(s.id) || s.bold,
+    }));
+  }
+  const ctx = activeLegContext.value;
+  if (!ctx) return [];
+  return stopEntries.value
+    .filter(
+      (s) =>
+        !s.isHidden &&
+        stopServesActiveLeg(s) &&
+        stopMatchesRouteDir(
+          s,
+          ctx.origin,
+          ctx.toward,
+          ctx.pointsA,
+          ctx.pointsB,
+          routeEditDir.value,
+        ),
+    )
+    .map((s) => ({
+      ...s,
+      bold: boldSet.has(s.id) || s.bold,
+    }));
 });
 
-const routeStopsModalList = computed(() => {
-  const entry = routeStopsModalEntry.value;
-  if (!entry) return [];
-  const code = normCode(entry.code);
-  return stopEntries.value.filter(
-    (s) =>
-      !s.isHidden &&
-      s.codes.some((c) => normCode(c) === code) &&
-      stopMatchesRouteDir(
-        s,
-        entry.origin,
-        entry.toward,
-        entry.pointsA,
-        entry.pointsB,
-        routeEditDir.value,
-      ),
-  );
+const modalLegKey = computed(() =>
+  activeLegContext.value
+    ? `${normCode(activeLegContext.value.sourceCode)}|${routeEditDir.value}`
+    : "",
+);
+
+const modalHasCustomOrder = computed(() =>
+  Boolean(modalLegKey.value && (overrides.value.leg_stop_orders?.[modalLegKey.value]?.length ?? 0) > 0),
+);
+
+const modalStopOccurrences = computed(() => {
+  const counts = new Map<string, number>();
+  for (const s of routeStopsModalList.value) {
+    counts.set(s.id, (counts.get(s.id) ?? 0) + 1);
+  }
+  return counts;
 });
 
 const attachableStops = computed(() => {
-  const targetCode = activeModalRouteCode.value;
+  const ctx = activeLegContext.value;
   const q = attachStopQuery.value.trim().toLowerCase();
-  if (!targetCode || !q) return [];
-  const results: StopEntry[] = [];
+  if (!ctx || !q) return [];
+  const results: { stop: StopEntry; alreadyOnRoute: boolean }[] = [];
   for (const s of stopEntries.value) {
-    if (s.isHidden || s.codes.some((c) => normCode(c) === targetCode)) continue;
+    if (s.isHidden) continue;
     if (
       s.name.toLowerCase().includes(q) ||
       s.id.toLowerCase().includes(q) ||
       s.toward.toLowerCase().includes(q)
     ) {
-      results.push(s);
-      if (results.length >= 8) break;
+      results.push({ stop: s, alreadyOnRoute: stopServesActiveLeg(s) });
+      if (results.length >= 10) break;
     }
   }
   return results;
@@ -928,11 +1070,25 @@ const hasRouteEdits = computed(
   () =>
     overrides.value.added_corridors.length > 0 ||
     overrides.value.removed_corridors.length > 0 ||
-    overrides.value.corridor_order.length > 0,
+    overrides.value.corridor_order.length > 0 ||
+    overrides.value.corridor_groups.length > 0 ||
+    Object.keys(overrides.value.leg_stop_orders ?? {}).length > 0,
+);
+
+const defaultGroups = computed(() => defaultCityGroups(selectedPref.value));
+
+const cityGroupOptions = computed(() =>
+  mergeGroupNames(defaultGroups.value, [
+    ...overrides.value.corridor_groups,
+    ...routeEntries.value.map((r) => r.group).filter(Boolean),
+  ]),
 );
 
 const hasStopEdits = computed(
-  () => overrides.value.added_stops.length > 0 || overrides.value.removed_stops.length > 0,
+  () =>
+    overrides.value.added_stops.length > 0 ||
+    overrides.value.removed_stops.length > 0 ||
+    (overrides.value.bold_stops?.length ?? 0) > 0,
 );
 
 const hasBusEdits = computed(() => (overrides.value.added_buses?.length ?? 0) > 0);
@@ -942,7 +1098,7 @@ const hasAnyEdits = computed(
 );
 
 const resetModalCopy = computed(() => {
-  const cityLabel = selectedPref.value === "1" ? "Yogyakarta" : "Surabaya";
+  const cityLabel = adminCityLabel(selectedPref.value);
   switch (resetModalScope.value) {
     case "routes":
       return {
@@ -1010,10 +1166,15 @@ function openNewRouteForm() {
   routeForm.jam_operasional = "05:30 - 21:00";
   routeForm.points_a = "";
   routeForm.points_b = "";
+  routeForm.group = "";
+  routeForm.newGroupName = "";
   polyErrorA.value = "";
   polyErrorB.value = "";
   routeEditDir.value = "a";
   attachStopQuery.value = "";
+  modalLegRows.value = [];
+  draggingStopIdx.value = null;
+  dragOverStopIdx.value = null;
   routeFormOpen.value = true;
 }
 
@@ -1029,11 +1190,16 @@ function editRouteEntry(entry: CorridorEntry) {
   routeForm.jam_operasional = entry.hours;
   routeForm.points_a = entry.pointsA;
   routeForm.points_b = entry.pointsB;
+  routeForm.group = entry.group;
+  routeForm.newGroupName = "";
   polyErrorA.value = "";
   polyErrorB.value = "";
   routeEditDir.value = "a";
   attachStopQuery.value = "";
+  draggingStopIdx.value = null;
+  dragOverStopIdx.value = null;
   routeFormOpen.value = true;
+  void loadModalLegStops();
 }
 
 async function saveRouteForm() {
@@ -1044,6 +1210,14 @@ async function saveRouteForm() {
   const routeName = routeForm.route_name.trim();
   if (!kor || !routeName) {
     showNotice("err", "Kode rute dan nama rute wajib diisi.");
+    return;
+  }
+  const finalGroup =
+    routeForm.group === "__new__"
+      ? routeForm.newGroupName.trim()
+      : routeForm.group.trim();
+  if (routeForm.group === "__new__" && !finalGroup) {
+    showNotice("err", "Masukkan nama hierarki baru.");
     return;
   }
   const polyA = resolvePolylineField(routeForm.points_a);
@@ -1075,6 +1249,7 @@ async function saveRouteForm() {
         pref: selectedPref.value,
         points_a: polyA.encoded || null,
         points_b: polyB.encoded || null,
+        group: finalGroup,
       }),
     });
     const json = await resp.json();
@@ -1129,7 +1304,7 @@ async function onRouteDrop(targetCode: string) {
   draggingCode.value = null;
   dragOverCode.value = null;
   if (!fromCode || fromCode === targetCode || !canReorderRoutes.value) return;
-  const next = routeEntries.value.map((r) => r.code);
+  const next = routeEntries.value.map((r) => r.sourceCode);
   const fromIdx = next.indexOf(fromCode);
   const toIdx = next.indexOf(targetCode);
   if (fromIdx < 0 || toIdx < 0) return;
@@ -1145,6 +1320,50 @@ function onRouteDragEnd() {
 
 async function resetRouteOrder() {
   await persistRouteOrder([], "Urutan rute dikembalikan ke bawaan.");
+}
+
+async function persistCorridorGroups(groups: string[], msg: string) {
+  busyAction.value = true;
+  try {
+    const resp = await adminFetch("/api/admin/corridors/groups", {
+      method: "POST",
+      body: JSON.stringify({ pref: selectedPref.value, groups }),
+    });
+    const json = await resp.json();
+    if (!resp.ok) {
+      showNotice("err", json.error || "Gagal menyimpan hierarki.");
+      return false;
+    }
+    overrides.value.corridor_groups = json.overrides?.corridor_groups ?? groups;
+    showNotice("ok", msg);
+    await store.invalidateCity(selectedPref.value);
+    return true;
+  } finally {
+    busyAction.value = false;
+  }
+}
+
+async function addCustomHierarchy() {
+  const name = newHierarchyInput.value.trim();
+  if (!name) return;
+  const existing = mergeGroupNames(defaultGroups.value, overrides.value.corridor_groups);
+  if (existing.some((g) => g.toLowerCase() === name.toLowerCase())) {
+    showNotice("err", `Hierarki "${name}" sudah ada.`);
+    return;
+  }
+  const next = [...overrides.value.corridor_groups, name];
+  const ok = await persistCorridorGroups(next, `Hierarki "${name}" ditambahkan.`);
+  if (ok) {
+    newHierarchyInput.value = "";
+  }
+}
+
+async function removeCustomHierarchy(name: string) {
+  const target = name.trim().toLowerCase();
+  const next = overrides.value.corridor_groups.filter(
+    (g) => g.trim().toLowerCase() !== target,
+  );
+  await persistCorridorGroups(next, `Hierarki "${name}" dihapus.`);
 }
 
 async function removeRouteEntry(entry: CorridorEntry, hideUpstream: boolean) {
@@ -1194,15 +1413,226 @@ function selectStopRouteFilter(code: string) {
   stopLimit.value = 60;
 }
 
+async function loadModalLegStops() {
+  const ctx = activeLegContext.value;
+  if (!ctx || !ctx.origin || !ctx.toward) {
+    modalLegRows.value = [];
+    return;
+  }
+  const wantOrigin = routeEditDir.value === "a" ? ctx.origin : ctx.toward;
+  const wantToward = routeEditDir.value === "a" ? ctx.toward : ctx.origin;
+  modalLegLoading.value = true;
+  try {
+    const params = new URLSearchParams({
+      pref: selectedPref.value,
+      kor: ctx.sourceCode,
+      origin: wantOrigin,
+      toward: wantToward,
+    });
+    const resp = await fetch(apiUrl(`/api/route-corridor?${params.toString()}`), {
+      cache: "no-store",
+    });
+    if (!resp.ok) {
+      modalLegRows.value = [];
+      return;
+    }
+    const json = await resp.json();
+    const rows = Array.isArray(json?.data) ? (json.data as RawStopRow[]) : [];
+    const byId = new Map<string, StopEntry>();
+    for (const s of stopEntries.value) byId.set(s.id, s);
+    const boldSet = new Set((overrides.value.bold_stops ?? []).map((id) => String(id).trim()));
+    const list: StopEntry[] = [];
+    for (const r of rows) {
+      const id = String(r.sh_id ?? "").trim();
+      if (!id) continue;
+      const isBold = boldSet.has(id) || Boolean(r.bold);
+      const existing = byId.get(id);
+      if (existing) {
+        list.push({ ...existing, bold: isBold });
+        continue;
+      }
+      const lat = Number(r.sh_lat);
+      const lng = Number(r.sh_lng);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+      list.push({
+        id,
+        name: String(r.sh_name ?? "Halte").trim(),
+        lat,
+        lng,
+        codes: [ctx.displayCode],
+        colors: [ctx.color],
+        primaryColor: ctx.color,
+        toward: String(r.toward ?? "").trim(),
+        isUpstream: true,
+        isCustom: false,
+        isHidden: false,
+        bold: isBold,
+      });
+    }
+    modalLegRows.value = list;
+  } catch {
+    modalLegRows.value = [];
+  } finally {
+    modalLegLoading.value = false;
+  }
+}
+
+watch(
+  [routeStopsModalCode, routeFormOpen, routeEditDir, () => routeForm.source_kor, () => routeForm.kor],
+  () => {
+    if (activeLegContext.value) {
+      void loadModalLegStops();
+    } else {
+      modalLegRows.value = [];
+    }
+  },
+);
+
 function openRouteStopsModal(code: string) {
   routeStopsModalCode.value = code.trim().toUpperCase();
   routeEditDir.value = "a";
   attachStopQuery.value = "";
+  draggingStopIdx.value = null;
+  dragOverStopIdx.value = null;
+  void loadModalLegStops();
 }
 
 function closeRouteStopsModal() {
   routeStopsModalCode.value = "";
   attachStopQuery.value = "";
+  modalLegRows.value = [];
+  draggingStopIdx.value = null;
+  dragOverStopIdx.value = null;
+}
+
+async function persistLegStopOrder(
+  sourceCode: string,
+  dir: "a" | "b",
+  stopIds: string[],
+  msg: string,
+) {
+  busyAction.value = true;
+  try {
+    const resp = await adminFetch("/api/admin/corridors/stop-order", {
+      method: "POST",
+      body: JSON.stringify({
+        pref: selectedPref.value,
+        code: sourceCode,
+        dir,
+        stop_ids: stopIds,
+      }),
+    });
+    const json = await resp.json();
+    if (!resp.ok) {
+      showNotice("err", json.error || "Gagal menyimpan urutan halte.");
+      return;
+    }
+    overrides.value.leg_stop_orders = json.overrides?.leg_stop_orders ?? {};
+    showNotice("ok", msg);
+    await Promise.all([loadModalLegStops(), store.invalidateCity(selectedPref.value)]);
+  } finally {
+    busyAction.value = false;
+  }
+}
+
+async function reorderModalStop(fromIdx: number, toIdx: number) {
+  const ctx = activeLegContext.value;
+  if (!ctx || fromIdx === toIdx) return;
+  const list = routeStopsModalList.value;
+  if (fromIdx < 0 || toIdx < 0 || fromIdx >= list.length || toIdx >= list.length) return;
+  const nextIds = list.map((s) => s.id);
+  const [moved] = nextIds.splice(fromIdx, 1);
+  nextIds.splice(toIdx, 0, moved);
+  await persistLegStopOrder(ctx.sourceCode, routeEditDir.value, nextIds, "Urutan halte diperbarui.");
+}
+
+async function duplicateModalStop(idx: number) {
+  const ctx = activeLegContext.value;
+  if (!ctx) return;
+  const list = routeStopsModalList.value;
+  if (idx < 0 || idx >= list.length) return;
+  const nextIds = list.map((s) => s.id);
+  nextIds.splice(idx + 1, 0, nextIds[idx]);
+  await persistLegStopOrder(ctx.sourceCode, routeEditDir.value, nextIds, "Halte diduplikasi dalam urutan.");
+}
+
+async function removeModalStopAt(idx: number) {
+  const ctx = activeLegContext.value;
+  if (!ctx) return;
+  const list = routeStopsModalList.value;
+  if (idx < 0 || idx >= list.length) return;
+  const nextIds = list.map((s) => s.id);
+  nextIds.splice(idx, 1);
+  await persistLegStopOrder(ctx.sourceCode, routeEditDir.value, nextIds, "Baris halte dihapus dari urutan.");
+}
+
+async function resetLegStopOrder() {
+  const ctx = activeLegContext.value;
+  if (!ctx) return;
+  await persistLegStopOrder(
+    ctx.sourceCode,
+    routeEditDir.value,
+    [],
+    "Urutan halte dikembalikan ke bawaan.",
+  );
+}
+
+function onStopDragStart(idx: number, ev: DragEvent) {
+  if (busyAction.value || modalLegLoading.value) return;
+  draggingStopIdx.value = idx;
+  if (ev.dataTransfer) {
+    ev.dataTransfer.effectAllowed = "move";
+    ev.dataTransfer.setData("text/plain", String(idx));
+  }
+}
+
+function onStopDragOver(idx: number, ev?: DragEvent) {
+  if (ev?.dataTransfer) {
+    ev.dataTransfer.dropEffect = "move";
+  }
+  if (draggingStopIdx.value === null || draggingStopIdx.value === idx) return;
+  dragOverStopIdx.value = idx;
+}
+
+async function onStopDrop(idx: number) {
+  const fromIdx = draggingStopIdx.value;
+  draggingStopIdx.value = null;
+  dragOverStopIdx.value = null;
+  if (fromIdx === null || fromIdx === idx) return;
+  await reorderModalStop(fromIdx, idx);
+}
+
+function onStopDragEnd() {
+  draggingStopIdx.value = null;
+  dragOverStopIdx.value = null;
+}
+
+async function toggleStopBold(entry: StopEntry) {
+  busyAction.value = true;
+  try {
+    const nextBold = !entry.bold;
+    const resp = await adminFetch("/api/admin/stops/bold", {
+      method: "POST",
+      body: JSON.stringify({
+        pref: selectedPref.value,
+        sh_id: entry.id,
+        bold: nextBold,
+      }),
+    });
+    const json = await resp.json();
+    if (!resp.ok) {
+      showNotice("err", json.error || "Gagal mengubah format teks halte.");
+      return;
+    }
+    overrides.value.bold_stops = json.overrides?.bold_stops ?? [];
+    for (const s of modalLegRows.value) {
+      if (s.id === entry.id) s.bold = nextBold;
+    }
+    showNotice("ok", nextBold ? `${entry.name} ditebalkan` : `Tebal pada ${entry.name} dimatikan`);
+    await store.invalidateCity(selectedPref.value);
+  } finally {
+    busyAction.value = false;
+  }
 }
 
 function openNewStopForm(prefillCode?: string, prefillToward?: string) {
@@ -1212,6 +1642,8 @@ function openNewStopForm(prefillCode?: string, prefillToward?: string) {
   stopForm.lngText = "";
   stopForm.corridorsText = prefillCode ?? selectedStopRoute.value;
   stopForm.toward = prefillToward ?? "";
+  stopForm.bold = false;
+  stopForm.initialBold = false;
   stopFormOpen.value = true;
 }
 
@@ -1222,6 +1654,20 @@ function editStopEntry(entry: StopEntry) {
   stopForm.lngText = String(entry.lng);
   stopForm.corridorsText = entry.codes.join(", ");
   stopForm.toward = entry.toward;
+  stopForm.bold = entry.bold;
+  stopForm.initialBold = entry.bold;
+  stopFormOpen.value = true;
+}
+
+function duplicateStopEntry(entry: StopEntry) {
+  stopForm.sh_id = "";
+  stopForm.sh_name = entry.name;
+  stopForm.latText = String(entry.lat);
+  stopForm.lngText = String(entry.lng);
+  stopForm.corridorsText = entry.codes.join(", ");
+  stopForm.toward = entry.toward;
+  stopForm.bold = entry.bold;
+  stopForm.initialBold = false;
   stopFormOpen.value = true;
 }
 
@@ -1237,6 +1683,7 @@ async function updateStopCorridors(
   }
   const colorMap = new Map<string, string>();
   for (const r of routeEntries.value) {
+    colorMap.set(normCode(r.sourceCode), r.color);
     colorMap.set(normCode(r.code), r.color);
   }
   const colors = nextCodes.map((c) => colorMap.get(normCode(c)) ?? "#64748b");
@@ -1264,33 +1711,73 @@ async function updateStopCorridors(
     }
     showNotice("ok", successMsg);
     await Promise.all([loadAdminState(), store.invalidateCity(selectedPref.value)]);
+    if (activeLegContext.value) {
+      await loadModalLegStops();
+    }
   } finally {
     busyAction.value = false;
   }
 }
 
-async function attachStopToRoute(entry: StopEntry, rawRouteCode: string, dirDestination?: string) {
-  const code = rawRouteCode.trim().toUpperCase();
-  if (!code) return;
-  if (entry.codes.some((c) => normCode(c) === normCode(code))) return;
+async function insertOrAttachStop(entry: StopEntry, dirDestination?: string) {
+  const ctx = activeLegContext.value;
+  if (!ctx) return;
   attachStopQuery.value = "";
-  const toward = !entry.toward && dirDestination ? dirDestination : entry.toward;
-  await updateStopCorridors(
-    entry,
-    [...entry.codes, code],
-    `${entry.name} ditambahkan ke rute ${code}`,
-    toward,
+  if (!stopServesActiveLeg(entry)) {
+    const toward = !entry.toward && dirDestination ? dirDestination : entry.toward;
+    await updateStopCorridors(
+      entry,
+      [...entry.codes, ctx.sourceCode],
+      `${entry.name} ditambahkan ke rute ${ctx.displayCode}`,
+      toward,
+    );
+    if (modalHasCustomOrder.value) {
+      const nextIds = [...routeStopsModalList.value.map((s) => s.id), entry.id];
+      await persistLegStopOrder(
+        ctx.sourceCode,
+        routeEditDir.value,
+        nextIds,
+        `${entry.name} disisipkan ke urutan.`,
+      );
+    }
+    return;
+  }
+  const nextIds = [...routeStopsModalList.value.map((s) => s.id), entry.id];
+  await persistLegStopOrder(
+    ctx.sourceCode,
+    routeEditDir.value,
+    nextIds,
+    `${entry.name} disisipkan ke urutan.`,
   );
 }
 
-async function detachStopFromRoute(entry: StopEntry, rawRouteCode: string) {
-  const code = rawRouteCode.trim().toUpperCase();
-  const next = entry.codes.filter((c) => normCode(c) !== normCode(code));
+async function detachStopFromRoute(entry: StopEntry, target: ActiveLegContext | string) {
+  let src = "";
+  let disp = "";
+  let allowDisp = false;
+  if (typeof target === "string") {
+    src = normCode(target);
+    const matched = routeEntries.value.find(
+      (r) => normCode(r.sourceCode) === src || normCode(r.code) === src,
+    );
+    disp = matched ? normCode(matched.code) : src;
+    allowDisp =
+      !matched ||
+      routeEntries.value.filter((r) => normCode(r.code) === disp).length <= 1;
+  } else {
+    src = normCode(target.sourceCode);
+    disp = normCode(target.displayCode);
+    allowDisp = allowActiveDisplayCode.value;
+  }
+  const next = entry.codes.filter((c) => {
+    const nc = normCode(c);
+    return nc !== src && !(allowDisp && nc === disp);
+  });
   await updateStopCorridors(
     entry,
     next,
     next.length > 0
-      ? `${entry.name} dilepas dari rute ${code}`
+      ? `${entry.name} dilepas dari rute ${disp}`
       : `${entry.name} disembunyikan`,
   );
 }
@@ -1324,7 +1811,7 @@ function stopHasChip(code: string): boolean {
     .includes(code);
 }
 
-async function saveStopForm() {
+async function saveStopForm(asNew = false) {
   const name = stopForm.sh_name.trim();
   const lat = Number(stopForm.latText.trim());
   const lng = Number(stopForm.lngText.trim());
@@ -1338,9 +1825,11 @@ async function saveStopForm() {
     return;
   }
 
+  const targetShId = asNew ? "" : stopForm.sh_id;
   const colorMap = new Map<string, string>();
   for (const r of routeEntries.value) {
-    colorMap.set(r.code, r.color);
+    colorMap.set(normCode(r.sourceCode), r.color);
+    colorMap.set(normCode(r.code), r.color);
   }
   const colors = codes.map((c) => colorMap.get(normCode(c)) ?? "#64748b");
 
@@ -1350,7 +1839,7 @@ async function saveStopForm() {
       method: "POST",
       body: JSON.stringify({
         pref: selectedPref.value,
-        sh_id: stopForm.sh_id,
+        sh_id: targetShId,
         sh_name: name,
         sh_lat: lat,
         sh_lng: lng,
@@ -1366,9 +1855,57 @@ async function saveStopForm() {
       showNotice("err", json.error || "Gagal menyimpan halte.");
       return;
     }
+    const addedList = Array.isArray(json.overrides?.added_stops)
+      ? (json.overrides.added_stops as RawStopRow[])
+      : [];
+    const savedId =
+      targetShId ||
+      String(addedList[addedList.length - 1]?.sh_id ?? "").trim();
+    if (savedId && (stopForm.bold !== stopForm.initialBold || (!targetShId && stopForm.bold))) {
+      const boldResp = await adminFetch("/api/admin/stops/bold", {
+        method: "POST",
+        body: JSON.stringify({
+          pref: selectedPref.value,
+          sh_id: savedId,
+          bold: stopForm.bold,
+        }),
+      });
+      if (boldResp.ok) {
+        const boldJson = await boldResp.json();
+        overrides.value.bold_stops = boldJson.overrides?.bold_stops ?? [];
+      }
+    }
+    const ctx = activeLegContext.value;
+    if (
+      !targetShId &&
+      savedId &&
+      ctx &&
+      modalHasCustomOrder.value &&
+      codes.some((c) => {
+        const nc = normCode(c);
+        return nc === normCode(ctx.sourceCode) || nc === normCode(ctx.displayCode);
+      })
+    ) {
+      const orderResp = await adminFetch("/api/admin/corridors/stop-order", {
+        method: "POST",
+        body: JSON.stringify({
+          pref: selectedPref.value,
+          code: ctx.sourceCode,
+          dir: routeEditDir.value,
+          stop_ids: [...routeStopsModalList.value.map((s) => s.id), savedId],
+        }),
+      });
+      if (orderResp.ok) {
+        const orderJson = await orderResp.json();
+        overrides.value.leg_stop_orders = orderJson.overrides?.leg_stop_orders ?? {};
+      }
+    }
     stopFormOpen.value = false;
     showNotice("ok", `${name} berhasil disimpan`);
     await Promise.all([loadAdminState(), store.invalidateCity(selectedPref.value)]);
+    if (activeLegContext.value) {
+      await loadModalLegStops();
+    }
   } finally {
     busyAction.value = false;
   }
@@ -1391,6 +1928,9 @@ async function removeStopEntry(entry: StopEntry, hideUpstream: boolean) {
         : `${entry.name} dihapus`,
     );
     await Promise.all([loadAdminState(), store.invalidateCity(selectedPref.value)]);
+    if (activeLegContext.value) {
+      await loadModalLegStops();
+    }
   } finally {
     busyAction.value = false;
   }
@@ -1670,20 +2210,14 @@ onMounted(async () => {
       <div class="top-bar">
         <div class="city-switcher" role="tablist" aria-label="Pilih kota">
           <button
+            v-for="c in ADMIN_CITIES"
+            :key="c.pref"
             type="button"
             class="city-pill"
-            :class="{ active: selectedPref === '3501', sb: selectedPref === '3501' }"
-            @click="switchCity('3501')"
+            :class="{ active: selectedPref === c.pref, [c.cls]: selectedPref === c.pref }"
+            @click="switchCity(c.pref)"
           >
-            Kota Surabaya (SB)
-          </button>
-          <button
-            type="button"
-            class="city-pill"
-            :class="{ active: selectedPref === '1', yk: selectedPref === '1' }"
-            @click="switchCity('1')"
-          >
-            Yogyakarta (YK)
+            {{ c.label }} ({{ c.short }})
           </button>
         </div>
         <div class="top-actions">
@@ -1801,6 +2335,44 @@ onMounted(async () => {
           </button>
         </div>
 
+        <div class="hierarchy-bar">
+          <div class="hierarchy-head">
+            <span class="hierarchy-title">Hierarki Rute</span>
+            <form class="hierarchy-add" @submit.prevent="addCustomHierarchy">
+              <input
+                v-model="newHierarchyInput"
+                type="text"
+                class="field-input hierarchy-input"
+                placeholder="Nama hierarki baru…"
+              />
+              <button
+                type="submit"
+                class="btn-soft sm"
+                :disabled="busyAction || !newHierarchyInput.trim()"
+              >
+                + Tambah Hierarki
+              </button>
+            </form>
+          </div>
+          <div v-if="defaultGroups.length > 0 || overrides.corridor_groups.length > 0" class="hierarchy-chips">
+            <span v-for="g in defaultGroups" :key="'def-' + g" class="hierarchy-chip">
+              {{ g }}
+            </span>
+            <span v-for="g in overrides.corridor_groups" :key="'cus-' + g" class="hierarchy-chip custom">
+              <span>{{ g }}</span>
+              <button
+                type="button"
+                class="chip-remove"
+                :disabled="busyAction"
+                :aria-label="`Hapus hierarki ${g}`"
+                @click="removeCustomHierarchy(g)"
+              >
+                ×
+              </button>
+            </span>
+          </div>
+        </div>
+
         <div v-if="loadingState" class="empty-card">Memuat data koridor…</div>
         <div v-else-if="filteredRoutes.length === 0" class="empty-card">Tidak ada rute yang cocok.</div>
         <ul v-else class="list-card">
@@ -1809,14 +2381,14 @@ onMounted(async () => {
             :key="entry.sourceCode + '-' + entry.code"
             class="list-row"
             :class="{
-              dragging: draggingCode === entry.code,
-              'drag-over': dragOverCode === entry.code,
+              dragging: draggingCode === entry.sourceCode,
+              'drag-over': dragOverCode === entry.sourceCode,
               'is-hidden': entry.isHidden,
             }"
             :draggable="canReorderRoutes && !busyAction"
-            @dragstart="onRouteDragStart(entry.code, $event)"
-            @dragover.prevent="onRouteDragOver(entry.code)"
-            @drop.prevent="onRouteDrop(entry.code)"
+            @dragstart="onRouteDragStart(entry.sourceCode, $event)"
+            @dragover.prevent="onRouteDragOver(entry.sourceCode)"
+            @drop.prevent="onRouteDrop(entry.sourceCode)"
             @dragend="onRouteDragEnd"
           >
             <div class="row-main">
@@ -1837,6 +2409,7 @@ onMounted(async () => {
               <div class="row-info">
                 <div class="row-title-line">
                   <span class="row-name">{{ entry.name }}</span>
+                  <span v-if="entry.group" class="status-tag group-pill">{{ entry.group }}</span>
                   <span v-if="entry.isHidden" class="status-tag hidden">Disembunyikan</span>
                 </div>
                 <span v-if="entry.via" class="row-via">{{ entry.via }}</span>
@@ -1862,7 +2435,7 @@ onMounted(async () => {
                   type="button"
                   class="row-action-btn"
                   :disabled="busyAction"
-                  @click="openRouteStopsModal(entry.code)"
+                  @click="openRouteStopsModal(entry.sourceCode)"
                 >
                   Halte
                 </button>
@@ -1909,11 +2482,11 @@ onMounted(async () => {
           </button>
           <button
             v-for="c in activeCorridorOptions"
-            :key="c.code"
+            :key="c.sourceCode"
             type="button"
             class="quick-chip"
-            :class="{ selected: selectedStopRoute === c.code }"
-            @click="selectStopRouteFilter(c.code)"
+            :class="{ selected: selectedStopRoute === c.sourceCode }"
+            @click="selectStopRouteFilter(c.sourceCode)"
           >
             <span class="quick-dot" :style="{ background: c.color }"></span>
             {{ corridorBadgeLabel(c.code) }}
@@ -1977,7 +2550,7 @@ onMounted(async () => {
               <div class="row-main">
                 <div class="row-info">
                   <div class="row-title-line">
-                    <span class="row-name">{{ entry.name }}</span>
+                    <span class="row-name" :class="{ bold: entry.bold }">{{ entry.name }}</span>
                     <span v-if="entry.isHidden" class="status-tag hidden">Disembunyikan</span>
                   </div>
                   <div class="stop-badges">
@@ -2010,6 +2583,24 @@ onMounted(async () => {
                   Pulihkan
                 </button>
                 <template v-else>
+                  <button
+                    type="button"
+                    class="row-action-btn bold-toggle"
+                    :class="{ active: entry.bold }"
+                    :disabled="busyAction"
+                    title="Tebalkan teks halte"
+                    @click="toggleStopBold(entry)"
+                  >
+                    B
+                  </button>
+                  <button
+                    type="button"
+                    class="row-action-btn"
+                    :disabled="busyAction"
+                    @click="duplicateStopEntry(entry)"
+                  >
+                    Duplikat
+                  </button>
                   <button
                     type="button"
                     class="row-action-btn"
@@ -2154,22 +2745,15 @@ onMounted(async () => {
             </div>
             <div class="site-city-pills" role="group" aria-label="Pilih kota popup">
               <button
+                v-for="c in ADMIN_CITIES"
+                :key="c.pref"
                 type="button"
                 class="quick-chip"
-                :class="{ selected: selectedPref === '3501' }"
+                :class="{ selected: selectedPref === c.pref }"
                 :disabled="busyAction || loadingState"
-                @click="switchCity('3501')"
+                @click="switchCity(c.pref)"
               >
-                Kota Surabaya (SB)
-              </button>
-              <button
-                type="button"
-                class="quick-chip"
-                :class="{ selected: selectedPref === '1' }"
-                :disabled="busyAction || loadingState"
-                @click="switchCity('1')"
-              >
-                Yogyakarta (YK)
+                {{ c.label }} ({{ c.short }})
               </button>
             </div>
           </div>
@@ -2177,7 +2761,7 @@ onMounted(async () => {
           <label class="toggle-row">
             <input v-model="popupForm.enabled" type="checkbox" class="sr-only-check" />
             <span class="toggle-copy">
-              Aktifkan popup untuk {{ selectedPref === "3501" ? "Kota Surabaya" : "Yogyakarta" }}
+              Aktifkan popup untuk {{ adminCityLabel(selectedPref) }}
             </span>
             <span class="toggle-switch" :class="{ on: popupForm.enabled }" aria-hidden="true">
               <span class="toggle-thumb"></span>
@@ -2247,7 +2831,7 @@ onMounted(async () => {
 
           <div class="site-card-foot">
             <button type="submit" class="btn-primary" :disabled="busyAction || loadingState">
-              Simpan Popup ({{ selectedPref === "3501" ? "SB" : "YK" }})
+              Simpan Popup ({{ adminCityShort(selectedPref) }})
             </button>
           </div>
         </form>
@@ -2431,6 +3015,23 @@ onMounted(async () => {
                 placeholder="05:30 - 21:00"
               />
             </label>
+            <label class="field field-wide">
+              <span class="field-label">Hierarki (opsional)</span>
+              <select v-model="routeForm.group" class="field-input">
+                <option value="">Tanpa hierarki</option>
+                <option v-for="g in cityGroupOptions" :key="g" :value="g">{{ g }}</option>
+                <option value="__new__">+ Buat hierarki baru…</option>
+              </select>
+            </label>
+            <label v-if="routeForm.group === '__new__'" class="field field-wide">
+              <span class="field-label">Nama Hierarki Baru</span>
+              <input
+                v-model="routeForm.newGroupName"
+                type="text"
+                class="field-input"
+                placeholder="cth. Tapal Kuda"
+              />
+            </label>
           </div>
 
           <div class="dir-switch-bar">
@@ -2521,20 +3122,29 @@ onMounted(async () => {
             <span v-if="polyErrorB" class="inline-err">{{ polyErrorB }}</span>
           </div>
 
-          <div v-if="routeForm.kor.trim()" class="route-stops-box">
+          <div v-if="activeLegContext" class="route-stops-box">
             <div class="route-stops-head">
               <span class="field-label">
-                Halte {{ corridorBadgeLabel(routeForm.kor) }} ·
+                Halte {{ corridorBadgeLabel(activeLegContext.displayCode) }} ·
                 {{ routeEditDir === "a" ? "A > B" : "B > A" }}
-                ({{ routeFormStops.length }})
+                ({{ routeStopsModalList.length }})
               </span>
               <div class="route-stops-head-actions">
+                <button
+                  v-if="modalHasCustomOrder"
+                  type="button"
+                  class="btn-soft sm"
+                  :disabled="busyAction || modalLegLoading"
+                  @click="resetLegStopOrder()"
+                >
+                  Reset Urutan
+                </button>
                 <button
                   type="button"
                   class="btn-soft sm"
                   @click="
                     openNewStopForm(
-                      routeForm.kor.trim().toUpperCase(),
+                      activeLegContext.sourceCode,
                       activeRouteDirDestination,
                     )
                   "
@@ -2549,42 +3159,98 @@ onMounted(async () => {
                 v-model="attachStopQuery"
                 type="search"
                 class="field-input"
-                placeholder="Cari halte yang sudah ada untuk ditambahkan ke arah ini…"
+                placeholder="Cari halte untuk ditambahkan atau disisipkan ke arah ini…"
               />
               <ul v-if="attachableStops.length > 0" class="attach-results">
-                <li v-for="s in attachableStops" :key="s.id" class="attach-row">
+                <li v-for="item in attachableStops" :key="item.stop.id" class="attach-row">
                   <div class="attach-info">
-                    <span class="attach-name">{{ s.name }}</span>
+                    <span class="attach-name">{{ item.stop.name }}</span>
                     <span class="row-meta">
-                      {{ s.codes.join(", ") }}
-                      <template v-if="s.toward"> · {{ s.toward }}</template>
+                      {{ item.stop.codes.join(", ") }}
+                      <template v-if="item.stop.toward"> · {{ item.stop.toward }}</template>
                     </span>
                   </div>
                   <button
                     type="button"
                     class="btn-soft sm"
                     :disabled="busyAction"
-                    @click="attachStopToRoute(s, routeForm.kor, activeRouteDirDestination)"
+                    @click="insertOrAttachStop(item.stop, activeRouteDirDestination)"
                   >
-                    + Tambah
+                    {{ item.alreadyOnRoute ? "+ Sisipkan" : "+ Tambah" }}
                   </button>
                 </li>
               </ul>
             </div>
 
-            <div v-if="routeFormStops.length === 0" class="route-stops-empty">
+            <div v-if="modalLegLoading && routeStopsModalList.length === 0" class="route-stops-empty">
+              Memuat urutan halte…
+            </div>
+            <div v-else-if="routeStopsModalList.length === 0" class="route-stops-empty">
               Belum ada halte untuk arah {{ routeEditDir === "a" ? "A > B" : "B > A" }}.
             </div>
             <ul v-else class="route-stops-list">
-              <li v-for="s in routeFormStops" :key="s.id" class="route-stop-item">
-                <div class="route-stop-info">
-                  <span class="route-stop-name">{{ s.name }}</span>
-                  <span class="row-meta">
-                    {{ s.lat.toFixed(5) }}, {{ s.lng.toFixed(5) }}
-                    <template v-if="s.toward"> · {{ s.toward }}</template>
-                  </span>
+              <li
+                v-for="(s, idx) in routeStopsModalList"
+                :key="`${s.id}-${idx}`"
+                class="route-stop-item"
+                :class="{
+                  dragging: draggingStopIdx === idx,
+                  'drag-over': dragOverStopIdx === idx,
+                }"
+                draggable="true"
+                @dragstart="onStopDragStart(idx, $event)"
+                @dragover.prevent="onStopDragOver(idx, $event)"
+                @drop.prevent="onStopDrop(idx)"
+                @dragend="onStopDragEnd"
+              >
+                <div class="route-stop-main">
+                  <span class="drag-handle" title="Seret untuk ubah urutan" aria-hidden="true">⋮⋮</span>
+                  <div class="route-stop-info">
+                    <span class="route-stop-name" :class="{ bold: s.bold }">{{ s.name }}</span>
+                    <span class="row-meta">
+                      {{ s.lat.toFixed(5) }}, {{ s.lng.toFixed(5) }}
+                      <template v-if="s.toward"> · {{ s.toward }}</template>
+                    </span>
+                  </div>
                 </div>
                 <div class="row-actions">
+                  <button
+                    type="button"
+                    class="btn-soft sm"
+                    :disabled="busyAction || idx === 0"
+                    title="Geser ke atas"
+                    @click="reorderModalStop(idx, idx - 1)"
+                  >
+                    ↑
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-soft sm"
+                    :disabled="busyAction || idx === routeStopsModalList.length - 1"
+                    title="Geser ke bawah"
+                    @click="reorderModalStop(idx, idx + 1)"
+                  >
+                    ↓
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-soft sm bold-toggle"
+                    :class="{ active: s.bold }"
+                    :disabled="busyAction"
+                    title="Tebalkan teks halte"
+                    @click="toggleStopBold(s)"
+                  >
+                    B
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-soft sm"
+                    :disabled="busyAction"
+                    title="Duplikat baris halte ini dalam urutan"
+                    @click="duplicateModalStop(idx)"
+                  >
+                    +2
+                  </button>
                   <button
                     type="button"
                     class="btn-soft sm"
@@ -2594,10 +3260,21 @@ onMounted(async () => {
                     Edit
                   </button>
                   <button
+                    v-if="(modalStopOccurrences.get(s.id) ?? 0) > 1"
                     type="button"
                     class="btn-danger sm"
                     :disabled="busyAction"
-                    @click="detachStopFromRoute(s, routeForm.kor)"
+                    title="Hapus kemunculan halte ini dari urutan"
+                    @click="removeModalStopAt(idx)"
+                  >
+                    Hapus
+                  </button>
+                  <button
+                    v-else
+                    type="button"
+                    class="btn-danger sm"
+                    :disabled="busyAction"
+                    @click="detachStopFromRoute(s, activeLegContext)"
                   >
                     Lepas
                   </button>
@@ -2681,11 +3358,20 @@ onMounted(async () => {
               </span>
               <div class="route-stops-head-actions">
                 <button
+                  v-if="modalHasCustomOrder"
+                  type="button"
+                  class="btn-soft sm"
+                  :disabled="busyAction || modalLegLoading"
+                  @click="resetLegStopOrder()"
+                >
+                  Reset Urutan
+                </button>
+                <button
                   type="button"
                   class="btn-primary sm"
                   @click="
                     openNewStopForm(
-                      routeStopsModalEntry.code,
+                      routeStopsModalEntry.sourceCode,
                       activeRouteDirDestination,
                     )
                   "
@@ -2700,48 +3386,98 @@ onMounted(async () => {
                 v-model="attachStopQuery"
                 type="search"
                 class="field-input"
-                placeholder="Cari halte yang sudah ada untuk ditambahkan ke arah ini…"
+                placeholder="Cari halte untuk ditambahkan atau disisipkan ke arah ini…"
               />
               <ul v-if="attachableStops.length > 0" class="attach-results">
-                <li v-for="s in attachableStops" :key="s.id" class="attach-row">
+                <li v-for="item in attachableStops" :key="item.stop.id" class="attach-row">
                   <div class="attach-info">
-                    <span class="attach-name">{{ s.name }}</span>
+                    <span class="attach-name">{{ item.stop.name }}</span>
                     <span class="row-meta">
-                      {{ s.codes.join(", ") }}
-                      <template v-if="s.toward"> · {{ s.toward }}</template>
+                      {{ item.stop.codes.join(", ") }}
+                      <template v-if="item.stop.toward"> · {{ item.stop.toward }}</template>
                     </span>
                   </div>
                   <button
                     type="button"
                     class="btn-soft sm"
                     :disabled="busyAction"
-                    @click="
-                      attachStopToRoute(
-                        s,
-                        routeStopsModalEntry.code,
-                        activeRouteDirDestination,
-                      )
-                    "
+                    @click="insertOrAttachStop(item.stop, activeRouteDirDestination)"
                   >
-                    + Tambah
+                    {{ item.alreadyOnRoute ? "+ Sisipkan" : "+ Tambah" }}
                   </button>
                 </li>
               </ul>
             </div>
 
-            <div v-if="routeStopsModalList.length === 0" class="route-stops-empty">
+            <div v-if="modalLegLoading && routeStopsModalList.length === 0" class="route-stops-empty">
+              Memuat urutan halte…
+            </div>
+            <div v-else-if="routeStopsModalList.length === 0" class="route-stops-empty">
               Belum ada halte untuk arah {{ routeEditDir === "a" ? "A > B" : "B > A" }}.
             </div>
             <ul v-else class="route-stops-list modal-stops-tall">
-              <li v-for="s in routeStopsModalList" :key="s.id" class="route-stop-item">
-                <div class="route-stop-info">
-                  <span class="route-stop-name">{{ s.name }}</span>
-                  <span class="row-meta">
-                    {{ s.lat.toFixed(5) }}, {{ s.lng.toFixed(5) }}
-                    <template v-if="s.toward"> · {{ s.toward }}</template>
-                  </span>
+              <li
+                v-for="(s, idx) in routeStopsModalList"
+                :key="`${s.id}-${idx}`"
+                class="route-stop-item"
+                :class="{
+                  dragging: draggingStopIdx === idx,
+                  'drag-over': dragOverStopIdx === idx,
+                }"
+                draggable="true"
+                @dragstart="onStopDragStart(idx, $event)"
+                @dragover.prevent="onStopDragOver(idx, $event)"
+                @drop.prevent="onStopDrop(idx)"
+                @dragend="onStopDragEnd"
+              >
+                <div class="route-stop-main">
+                  <span class="drag-handle" title="Seret untuk ubah urutan" aria-hidden="true">⋮⋮</span>
+                  <div class="route-stop-info">
+                    <span class="route-stop-name" :class="{ bold: s.bold }">{{ s.name }}</span>
+                    <span class="row-meta">
+                      {{ s.lat.toFixed(5) }}, {{ s.lng.toFixed(5) }}
+                      <template v-if="s.toward"> · {{ s.toward }}</template>
+                    </span>
+                  </div>
                 </div>
                 <div class="row-actions">
+                  <button
+                    type="button"
+                    class="btn-soft sm"
+                    :disabled="busyAction || idx === 0"
+                    title="Geser ke atas"
+                    @click="reorderModalStop(idx, idx - 1)"
+                  >
+                    ↑
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-soft sm"
+                    :disabled="busyAction || idx === routeStopsModalList.length - 1"
+                    title="Geser ke bawah"
+                    @click="reorderModalStop(idx, idx + 1)"
+                  >
+                    ↓
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-soft sm bold-toggle"
+                    :class="{ active: s.bold }"
+                    :disabled="busyAction"
+                    title="Tebalkan teks halte"
+                    @click="toggleStopBold(s)"
+                  >
+                    B
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-soft sm"
+                    :disabled="busyAction"
+                    title="Duplikat baris halte ini dalam urutan"
+                    @click="duplicateModalStop(idx)"
+                  >
+                    +2
+                  </button>
                   <button
                     type="button"
                     class="btn-soft sm"
@@ -2751,10 +3487,21 @@ onMounted(async () => {
                     Edit
                   </button>
                   <button
+                    v-if="(modalStopOccurrences.get(s.id) ?? 0) > 1"
                     type="button"
                     class="btn-danger sm"
                     :disabled="busyAction"
-                    @click="detachStopFromRoute(s, routeStopsModalEntry.code)"
+                    title="Hapus kemunculan halte ini dari urutan"
+                    @click="removeModalStopAt(idx)"
+                  >
+                    Hapus
+                  </button>
+                  <button
+                    v-else
+                    type="button"
+                    class="btn-danger sm"
+                    :disabled="busyAction"
+                    @click="activeLegContext && detachStopFromRoute(s, activeLegContext)"
                   >
                     Lepas
                   </button>
@@ -2776,7 +3523,7 @@ onMounted(async () => {
       @mousedown="onBackdropMouseDown"
       @click="onBackdropClick($event, () => (stopFormOpen = false))"
     >
-      <form class="modal-card" @submit.prevent="saveStopForm">
+      <form class="modal-card" @submit.prevent="saveStopForm(false)">
         <div class="modal-head">
           <h2 class="editor-title">
             {{ stopForm.sh_id ? `Edit Halte (${stopForm.sh_name || stopForm.sh_id})` : "Tambah Halte Baru" }}
@@ -2913,10 +3660,27 @@ onMounted(async () => {
               </button>
             </div>
           </div>
+
+          <label class="toggle-row">
+            <span class="toggle-copy">Tebalkan teks halte (Bold)</span>
+            <input v-model="stopForm.bold" type="checkbox" class="sr-only-check" />
+            <span class="toggle-switch" :class="{ on: stopForm.bold }" aria-hidden="true">
+              <span class="toggle-thumb"></span>
+            </span>
+          </label>
         </div>
 
         <div class="modal-foot">
           <button type="button" class="btn-soft" @click="stopFormOpen = false">Batal</button>
+          <button
+            v-if="stopForm.sh_id"
+            type="button"
+            class="btn-soft"
+            :disabled="busyAction"
+            @click="saveStopForm(true)"
+          >
+            Simpan sbg Baru
+          </button>
           <button type="submit" class="btn-primary" :disabled="busyAction">Simpan Halte</button>
         </div>
       </form>
@@ -3236,6 +4000,18 @@ onMounted(async () => {
 .city-pill.active.yk {
   background: #eab308;
   color: #0f172a;
+}
+.city-pill.active.bd {
+  background: #1d4ed8;
+  color: #ffffff;
+}
+.city-pill.active.jtm {
+  background: #15803d;
+  color: #ffffff;
+}
+.city-pill.active.bl {
+  background: #c2410c;
+  color: #ffffff;
 }
 .top-actions {
   display: flex;
@@ -3727,8 +4503,35 @@ onMounted(async () => {
 .attach-name,
 .route-stop-name {
   font-size: 0.84rem;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--text-strong);
+}
+.route-stop-name.bold,
+.row-name.bold {
+  font-weight: 700;
+  color: var(--text-strong);
+}
+.route-stop-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.route-stop-item.dragging {
+  opacity: 0.45;
+}
+.route-stop-item.drag-over {
+  border-top: 2px solid #dc2626;
+}
+.bold-toggle {
+  font-weight: 800;
+  min-width: 28px;
+}
+.bold-toggle.active {
+  background: #991b1b;
+  border-color: #991b1b;
+  color: #ffffff;
 }
 .route-stops-empty {
   font-size: 0.82rem;
@@ -3861,6 +4664,79 @@ onMounted(async () => {
 .status-tag.hidden {
   color: var(--err-text);
   border-color: var(--err-border);
+}
+.status-tag.group-pill {
+  color: var(--text-secondary);
+  background: var(--bg-control-soft);
+}
+.hierarchy-bar {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.hierarchy-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.hierarchy-title {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+.hierarchy-add {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 260px;
+  max-width: 380px;
+}
+.hierarchy-input {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  font-size: 0.82rem;
+}
+.hierarchy-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.hierarchy-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--bg-control-soft);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+.hierarchy-chip.custom {
+  color: var(--text-strong);
+  border-color: var(--border-strong);
+}
+.chip-remove {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.95rem;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+}
+.chip-remove:hover:not(:disabled) {
+  color: var(--err-text);
 }
 .row-actions {
   display: flex;

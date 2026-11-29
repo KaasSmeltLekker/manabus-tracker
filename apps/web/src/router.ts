@@ -1,11 +1,15 @@
 import { ref } from "vue";
 import { BASE_PATH } from "./config";
+import { trackingCorridorKey } from "./stores/transitHelpers";
 
-export type CityId = "surabaya" | "yogyakarta";
+export type CityId = "surabaya" | "yogyakarta" | "bandung" | "jatim" | "bali";
 
 export const CITY_PREF: Record<CityId, string> = {
   surabaya: "3501",
   yogyakarta: "1",
+  bandung: "63",
+  jatim: "5",
+  bali: "15",
 };
 
 type PageRoute =
@@ -17,14 +21,14 @@ type PageRoute =
   | { name: "stop"; city: CityId; stopId: string };
 
 function isCityId(s: string): s is CityId {
-  return s === "surabaya" || s === "yogyakarta";
+  return s === "surabaya" || s === "yogyakarta" || s === "bandung" || s === "jatim" || s === "bali";
 }
 
 function normalizeCorridorParam(raw: string, city: CityId): string | null {
   try {
     const decoded = decodeURIComponent(raw).trim().toUpperCase();
     if (!decoded) return null;
-    return city === "surabaya" && decoded === "SBT" ? "R1" : decoded;
+    return trackingCorridorKey(decoded, CITY_PREF[city]);
   } catch {
     return null;
   }
@@ -59,19 +63,19 @@ function parsePath(rawPathname: string): PageRoute {
   if (/^\/atmin\/?$/i.test(pathname)) {
     return { name: "admin" };
   }
-  const cityMatch = pathname.match(/^\/(surabaya|yogyakarta)\/?$/i);
+  const cityMatch = pathname.match(/^\/(surabaya|yogyakarta|bandung|jatim|bali)\/?$/i);
   if (cityMatch) {
     const city = cityMatch[1].toLowerCase();
     if (isCityId(city)) return { name: "city", city };
   }
 
-  const cityAllMatch = pathname.match(/^\/(surabaya|yogyakarta)\/semua\/?$/i);
+  const cityAllMatch = pathname.match(/^\/(surabaya|yogyakarta|bandung|jatim|bali)\/semua\/?$/i);
   if (cityAllMatch) {
     const city = cityAllMatch[1].toLowerCase();
     if (isCityId(city)) return { name: "all", city };
   }
 
-  const cityStopMatch = pathname.match(/^\/(surabaya|yogyakarta)\/halte\/([^/]+)\/?$/i);
+  const cityStopMatch = pathname.match(/^\/(surabaya|yogyakarta|bandung|jatim|bali)\/halte\/([^/]+)\/?$/i);
   if (cityStopMatch) {
     const city = cityStopMatch[1].toLowerCase();
     const stopId = decodeStopParam(cityStopMatch[2]);
@@ -79,7 +83,7 @@ function parsePath(rawPathname: string): PageRoute {
     return { name: "home" };
   }
 
-  const cityCorridorMatch = pathname.match(/^\/(surabaya|yogyakarta)\/rute\/([^/]+)\/?$/i);
+  const cityCorridorMatch = pathname.match(/^\/(surabaya|yogyakarta|bandung|jatim|bali)\/rute\/([^/]+)\/?$/i);
   if (cityCorridorMatch) {
     const city = cityCorridorMatch[1].toLowerCase();
     if (isCityId(city)) {
@@ -112,6 +116,7 @@ let lastNonStopPath =
   currentRoute.value.name === "stop"
     ? `/${currentRoute.value.city}`
     : stripBase(window.location.pathname);
+const crossCityReturns: { toPath: string; fromPath: string }[] = [];
 
 export function activeCity(): CityId {
   const r = currentRoute.value;
@@ -138,6 +143,7 @@ function navigate(path: string, options?: { replace?: boolean }) {
 }
 
 export function goHome() {
+  crossCityReturns.length = 0;
   navigate("/");
 }
 
@@ -146,6 +152,7 @@ export function goAdmin() {
 }
 
 export function goCity(city: CityId) {
+  crossCityReturns.length = 0;
   navigate(`/${city}`);
 }
 
@@ -154,10 +161,30 @@ export function goAll(city?: CityId) {
 }
 
 export function goCorridor(code: string, city?: CityId) {
-  const targetCity = city ?? activeCity();
+  const fromCity = activeCity();
+  const fromPath = stripBase(window.location.pathname);
+  const targetCity = city ?? fromCity;
   const norm = code.trim().toUpperCase();
-  const target = targetCity === "surabaya" && norm === "SBT" ? "R1" : norm;
-  navigate(`/${targetCity}/rute/${encodeURIComponent(target)}`);
+  const target = trackingCorridorKey(norm, CITY_PREF[targetCity]);
+  const targetPath = `/${targetCity}/rute/${encodeURIComponent(target)}`;
+  if (city && city !== fromCity) {
+    crossCityReturns.push({ toPath: targetPath, fromPath });
+  }
+  navigate(targetPath);
+}
+
+export function goBackFromCorridor() {
+  const cur = stripBase(window.location.pathname);
+  if (crossCityReturns.length > 0 && crossCityReturns[crossCityReturns.length - 1].toPath === cur) {
+    const entry = crossCityReturns.pop()!;
+    if (internalDepth > 0) {
+      window.history.back();
+    } else {
+      navigate(entry.fromPath);
+    }
+    return;
+  }
+  goCity(activeCity());
 }
 
 export function goStop(stopId: string, city?: CityId) {
@@ -184,8 +211,15 @@ window.addEventListener("popstate", (e: PopStateEvent) => {
   const stateDepth = (e.state as { depth?: unknown } | null)?.depth;
   internalDepth = typeof stateDepth === "number" ? stateDepth : 0;
   currentRoute.value = parsePath(window.location.pathname);
+  const curPath = stripBase(window.location.pathname);
+  while (
+    crossCityReturns.length > 0 &&
+    crossCityReturns[crossCityReturns.length - 1].toPath !== curPath
+  ) {
+    crossCityReturns.pop();
+  }
   if (currentRoute.value.name !== "stop") {
-    lastNonStopPath = stripBase(window.location.pathname);
+    lastNonStopPath = curPath;
   }
 });
 

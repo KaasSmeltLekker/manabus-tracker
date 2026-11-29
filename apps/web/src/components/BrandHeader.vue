@@ -192,6 +192,18 @@ onBeforeUnmount(() => {
   background: #eab308;
   color: #0f172a;
 }
+.brand-bar.city-bandung {
+  background: #1d4ed8;
+  color: #ffffff;
+}
+.brand-bar.city-jatim {
+  background: #15803d;
+  color: #ffffff;
+}
+.brand-bar.city-bali {
+  background: #c2410c;
+  color: #ffffff;
+}
 .brand-bar.mode-admin {
   background: #7f1d1d;
   color: #ffffff;

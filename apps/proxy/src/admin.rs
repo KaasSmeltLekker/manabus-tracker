@@ -3,8 +3,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
+
+static NEXT_CUSTOM_STOP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -36,6 +39,9 @@ pub struct CityOverrides {
     pub added_corridors: Vec<CustomCorridor>,
     pub removed_corridors: Vec<String>,
     pub corridor_order: Vec<String>,
+    pub corridor_groups: Vec<String>,
+    pub leg_stop_orders: HashMap<String, Vec<String>>,
+    pub bold_stops: Vec<String>,
     pub added_stops: Vec<CustomStop>,
     pub removed_stops: Vec<String>,
     pub added_buses: Vec<CustomBus>,
@@ -64,6 +70,8 @@ pub struct CustomCorridor {
     pub points_a: Option<String>,
     #[serde(default)]
     pub points_b: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -370,18 +378,32 @@ impl AdminStore {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from);
+        corridor.group = corridor.group.map(|g| g.trim().to_string());
 
         let mut guard = self.data.write().await;
         let city = guard.cities.entry(pref.to_string()).or_default();
+        if let Some(ref g) = corridor.group {
+            if !g.is_empty()
+                && !is_builtin_group(pref, g)
+                && !city
+                    .corridor_groups
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(g))
+            {
+                city.corridor_groups.push(g.clone());
+            }
+        }
         city.removed_corridors
             .retain(|c| norm_code(c) != key && src_norm.as_deref() != Some(norm_code(c).as_str()));
         let existing_pos = city.added_corridors.iter().position(|c| {
             let ck = norm_code(&c.kor);
             let cs = c.source_kor.as_deref().map(norm_code);
-            ck == key
-                || src_norm.as_deref() == Some(ck.as_str())
-                || (src_norm.is_some() && cs == src_norm)
-                || cs.as_deref() == Some(key.as_str())
+            if let Some(src) = &src_norm {
+                cs.as_deref() == Some(src.as_str()) || (cs.is_none() && ck == *src)
+            } else {
+                (!corridor.id.is_empty() && c.id == corridor.id)
+                    || (cs.is_none() && ck == key)
+            }
         });
         if let Some(pos) = existing_pos {
             city.added_corridors[pos] = corridor;
@@ -390,9 +412,17 @@ impl AdminStore {
         }
         if let Some(src) = src_norm {
             if src != key {
-                for item in &mut city.corridor_order {
-                    if norm_code(item) == src {
-                        *item = key.clone();
+                let colliding = city
+                    .added_corridors
+                    .iter()
+                    .filter(|c| norm_code(&c.kor) == key)
+                    .count()
+                    > 1;
+                if !colliding {
+                    for item in &mut city.corridor_order {
+                        if norm_code(item) == src {
+                            *item = key.clone();
+                        }
                     }
                 }
             }
@@ -423,6 +453,81 @@ impl AdminStore {
         Ok(updated)
     }
 
+    pub async fn set_corridor_groups(
+        &self,
+        pref: &str,
+        groups: Vec<String>,
+    ) -> anyhow::Result<CityOverrides> {
+        let mut cleaned: Vec<String> = Vec::new();
+        for raw in groups {
+            let name = raw.trim().to_string();
+            if name.is_empty()
+                || is_builtin_group(pref, &name)
+                || cleaned.iter().any(|g| g.eq_ignore_ascii_case(&name))
+            {
+                continue;
+            }
+            cleaned.push(name);
+        }
+        let mut guard = self.data.write().await;
+        let city = guard.cities.entry(pref.to_string()).or_default();
+        city.corridor_groups = cleaned;
+        let updated = city.clone();
+        self.persist(&guard).await?;
+        Ok(updated)
+    }
+
+    pub async fn set_leg_stop_order(
+        &self,
+        pref: &str,
+        code: &str,
+        dir: &str,
+        stop_ids: Vec<String>,
+    ) -> anyhow::Result<CityOverrides> {
+        let code_key = norm_code(code);
+        let dir_key = dir.trim().to_ascii_lowercase();
+        if code_key.is_empty() || (dir_key != "a" && dir_key != "b") {
+            anyhow::bail!("valid corridor code and dir (a/b) are required");
+        }
+        let cleaned: Vec<String> = stop_ids
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let leg_key = format!("{code_key}|{dir_key}");
+        let mut guard = self.data.write().await;
+        let city = guard.cities.entry(pref.to_string()).or_default();
+        if cleaned.is_empty() {
+            city.leg_stop_orders.remove(&leg_key);
+        } else {
+            city.leg_stop_orders.insert(leg_key, cleaned);
+        }
+        let updated = city.clone();
+        self.persist(&guard).await?;
+        Ok(updated)
+    }
+
+    pub async fn set_stop_bold(
+        &self,
+        pref: &str,
+        sh_id: &str,
+        bold: bool,
+    ) -> anyhow::Result<CityOverrides> {
+        let id = sh_id.trim().to_string();
+        if id.is_empty() {
+            anyhow::bail!("sh_id is required");
+        }
+        let mut guard = self.data.write().await;
+        let city = guard.cities.entry(pref.to_string()).or_default();
+        city.bold_stops.retain(|x| x != &id);
+        if bold {
+            city.bold_stops.push(id);
+        }
+        let updated = city.clone();
+        self.persist(&guard).await?;
+        Ok(updated)
+    }
+
     pub async fn remove_corridor(
         &self,
         pref: &str,
@@ -437,13 +542,20 @@ impl AdminStore {
         let city = guard.cities.entry(pref.to_string()).or_default();
         let mut orig_source: Option<String> = None;
         let before = city.added_corridors.len();
+        let has_source_match = city.added_corridors.iter().any(|c| {
+            c.source_kor
+                .as_deref()
+                .map(norm_code)
+                .as_deref()
+                == Some(key.as_str())
+        });
         city.added_corridors.retain(|c| {
-            let matches = norm_code(&c.kor) == key
-                || c.source_kor
-                    .as_deref()
-                    .map(norm_code)
-                    .as_deref()
-                    == Some(key.as_str());
+            let cs = c.source_kor.as_deref().map(norm_code);
+            let matches = if has_source_match {
+                cs.as_deref() == Some(key.as_str())
+            } else {
+                norm_code(&c.kor) == key
+            };
             if matches {
                 if let Some(src) = &c.source_kor {
                     orig_source = Some(norm_code(src));
@@ -465,7 +577,7 @@ impl AdminStore {
         }
         if hide_upstream || !removed_custom {
             city.corridor_order
-                .retain(|c| norm_code(c) != key && norm_code(c) != target_hide);
+                .retain(|c| norm_code(c) != target_hide && (has_source_match || norm_code(c) != key));
         }
         let updated = city.clone();
         self.persist(&guard).await?;
@@ -505,7 +617,8 @@ impl AdminStore {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis())
                 .unwrap_or(0);
-            format!("custom-{ms}")
+            let seq = NEXT_CUSTOM_STOP_SEQ.fetch_add(1, Ordering::Relaxed);
+            format!("custom-{ms}-{seq}")
         } else {
             sh_id
         };
@@ -678,10 +791,13 @@ impl AdminStore {
                 city.added_corridors.clear();
                 city.removed_corridors.clear();
                 city.corridor_order.clear();
+                city.corridor_groups.clear();
+                city.leg_stop_orders.clear();
             }
             "stops" => {
                 city.added_stops.clear();
                 city.removed_stops.clear();
+                city.bold_stops.clear();
             }
             "buses" => {
                 removed_bus_ids = city.added_buses.iter().map(|b| b.id.clone()).collect();
@@ -691,8 +807,11 @@ impl AdminStore {
                 city.added_corridors.clear();
                 city.removed_corridors.clear();
                 city.corridor_order.clear();
+                city.corridor_groups.clear();
+                city.leg_stop_orders.clear();
                 city.added_stops.clear();
                 city.removed_stops.clear();
+                city.bold_stops.clear();
                 removed_bus_ids = city.added_buses.iter().map(|b| b.id.clone()).collect();
                 city.added_buses.clear();
             }
@@ -855,6 +974,12 @@ fn value_string(val: &Value) -> String {
     }
 }
 
+fn is_builtin_group(pref: &str, name: &str) -> bool {
+    pref == "5"
+        && (name.eq_ignore_ascii_case("Gerbangkertosusila")
+            || name.eq_ignore_ascii_case("Malang Raya"))
+}
+
 fn corridor_row_code(row: &Value) -> String {
     for key in ["kor", "kode", "corridor", "route_code"] {
         if let Some(v) = row.get(key) {
@@ -876,7 +1001,7 @@ fn patch_corridor_object(obj: &mut Map<String, Value>, custom: &CustomCorridor) 
         }
     }
     if let Some(src) = &custom.source_kor {
-        if norm_code(src) != norm_code(&custom.kor) {
+        if !src.trim().is_empty() {
             obj.insert("source_kor".into(), Value::String(src.clone()));
         }
     }
@@ -901,17 +1026,30 @@ fn patch_corridor_object(obj: &mut Map<String, Value>, custom: &CustomCorridor) 
     if let Some(pts_b) = &custom.points_b {
         obj.insert("points_b".into(), Value::String(pts_b.clone()));
     }
+    if let Some(group) = &custom.group {
+        obj.insert("group".into(), Value::String(group.clone()));
+    }
 }
 
 pub fn upstream_kor_for(data: &AdminData, pref: &str, kor: &str) -> String {
     let target = norm_code(kor);
     if let Some(city) = data.cities.get(pref) {
         for c in &city.added_corridors {
-            if norm_code(&c.kor) == target {
-                if let Some(src) = &c.source_kor {
-                    if !src.trim().is_empty() {
-                        return src.clone();
-                    }
+            if let Some(src) = &c.source_kor {
+                if !src.trim().is_empty() && norm_code(src) == target {
+                    return src.clone();
+                }
+            }
+        }
+        let matching_display: Vec<&CustomCorridor> = city
+            .added_corridors
+            .iter()
+            .filter(|c| norm_code(&c.kor) == target)
+            .collect();
+        if matching_display.len() == 1 {
+            if let Some(src) = &matching_display[0].source_kor {
+                if !src.trim().is_empty() {
+                    return src.clone();
                 }
             }
         }
@@ -919,14 +1057,14 @@ pub fn upstream_kor_for(data: &AdminData, pref: &str, kor: &str) -> String {
     kor.to_string()
 }
 
-pub fn resolve_upstream_leg_endpoints(
+pub fn resolve_upstream_leg_endpoints_with_dir(
     raw_corridors: &[Value],
     data: &AdminData,
     pref: &str,
     kor: &str,
     req_origin: &str,
     req_toward: &str,
-) -> (String, String, String) {
+) -> (String, String, String, &'static str) {
     let upstream_kor = upstream_kor_for(data, pref, kor);
     let target_upstream = norm_code(&upstream_kor);
     let raw_row = raw_corridors.iter().find(|row| {
@@ -936,12 +1074,12 @@ pub fn resolve_upstream_leg_endpoints(
             .any(|v| norm_code(v) == target_upstream)
     });
     let Some(row) = raw_row else {
-        return (upstream_kor, req_origin.to_string(), req_toward.to_string());
+        return (upstream_kor, req_origin.to_string(), req_toward.to_string(), "a");
     };
     let raw_origin = row.get("origin").and_then(Value::as_str).unwrap_or("");
     let raw_toward = row.get("toward").and_then(Value::as_str).unwrap_or("");
     if raw_origin.trim().is_empty() || raw_toward.trim().is_empty() {
-        return (upstream_kor, req_origin.to_string(), req_toward.to_string());
+        return (upstream_kor, req_origin.to_string(), req_toward.to_string(), "a");
     }
 
     let ro = req_origin.trim();
@@ -950,13 +1088,13 @@ pub fn resolve_upstream_leg_endpoints(
     let ov_corridor = data.cities.get(pref).and_then(|city| {
         city.added_corridors
             .iter()
-            .find(|c| norm_code(&c.kor) == target_kor)
+            .find(|c| norm_code(&c.kor) == target_kor || c.source_kor.as_deref().map(norm_code).as_deref() == Some(target_upstream.as_str()))
     });
 
     let is_reverse = if let Some(ov) = ov_corridor {
         let ov_o = ov.origin.trim();
         let ov_t = ov.toward.trim();
-        if !ov_o.is_empty() && !ov_t.is_empty() {
+        if !ov_o.is_empty() && !ov_t.is_empty() && !ov_o.eq_ignore_ascii_case(ov_t) {
             if ro.eq_ignore_ascii_case(ov_t) && rt.eq_ignore_ascii_case(ov_o) {
                 true
             } else if ro.eq_ignore_ascii_case(ov_o) && rt.eq_ignore_ascii_case(ov_t) {
@@ -1002,23 +1140,41 @@ pub fn resolve_upstream_leg_endpoints(
     };
 
     if is_reverse {
-        (upstream_kor, raw_toward.to_string(), raw_origin.to_string())
+        (upstream_kor, raw_toward.to_string(), raw_origin.to_string(), "b")
     } else {
-        (upstream_kor, raw_origin.to_string(), raw_toward.to_string())
+        (upstream_kor, raw_origin.to_string(), raw_toward.to_string(), "a")
     }
 }
 
 fn renamed_corridor_map(city: &CityOverrides) -> HashMap<String, String> {
+    let mut target_counts: HashMap<String, usize> = HashMap::new();
+    for c in &city.added_corridors {
+        let tk = norm_code(&c.kor);
+        if !tk.is_empty() {
+            *target_counts.entry(tk).or_insert(0) += 1;
+        }
+    }
     let mut map = HashMap::new();
     for c in &city.added_corridors {
         if let Some(src) = &c.source_kor {
             let s = norm_code(src);
-            if !s.is_empty() && s != norm_code(&c.kor) {
+            let tk = norm_code(&c.kor);
+            if !s.is_empty() && s != tk && target_counts.get(&tk).copied().unwrap_or(0) <= 1 {
                 map.insert(s, c.kor.clone());
             }
         }
     }
     map
+}
+
+fn corridor_row_source_code(row: &Value) -> String {
+    if let Some(v) = row.get("source_kor") {
+        let s = norm_code(&value_string(v));
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    corridor_row_code(row)
 }
 
 fn rewrite_stop_corridors(row: &mut Value, renames: &HashMap<String, String>) {
@@ -1059,22 +1215,20 @@ pub fn apply_corridor_overrides(payload: &mut Value, data: &AdminData, pref: &st
     if !removed.is_empty() {
         arr.retain(|row| !removed.contains(&corridor_row_code(row)));
     }
+    let orig_codes: Vec<String> = arr.iter().map(corridor_row_code).collect();
     for custom in &city.added_corridors {
-        let match_target = custom
+        let src_target = custom
             .source_kor
             .as_deref()
             .map(norm_code)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| norm_code(&custom.kor));
-        let fallback_target = norm_code(&custom.kor);
-        if let Some(existing) = arr
-            .iter_mut()
-            .find(|row| {
-                let rc = corridor_row_code(row);
-                rc == match_target || rc == fallback_target
-            })
-            .and_then(Value::as_object_mut)
-        {
+            .filter(|s| !s.is_empty());
+        let match_idx = if let Some(ref src) = src_target {
+            orig_codes.iter().position(|rc| rc == src)
+        } else {
+            let fallback = norm_code(&custom.kor);
+            orig_codes.iter().position(|rc| rc == &fallback)
+        };
+        if let Some(existing) = match_idx.and_then(|idx| arr.get_mut(idx)).and_then(Value::as_object_mut) {
             patch_corridor_object(existing, custom);
         } else if let Ok(val) = serde_json::to_value(custom) {
             arr.push(val);
@@ -1088,15 +1242,38 @@ pub fn apply_corridor_overrides(payload: &mut Value, data: &AdminData, pref: &st
             .map(|(idx, c)| (norm_code(c), idx))
             .collect();
         for row in arr.iter_mut() {
+            let src = corridor_row_source_code(row);
             let rc = corridor_row_code(row);
-            if let (Some(&rank), Some(obj)) = (ranks.get(&rc), row.as_object_mut()) {
+            if let (Some(&rank), Some(obj)) = (
+                ranks.get(&src).or_else(|| ranks.get(&rc)),
+                row.as_object_mut(),
+            ) {
                 obj.insert("sort_order".into(), Value::Number(rank.into()));
             }
         }
         arr.sort_by_key(|row| {
+            let src = corridor_row_source_code(row);
             let rc = corridor_row_code(row);
-            ranks.get(&rc).copied().unwrap_or(usize::MAX)
+            ranks
+                .get(&src)
+                .or_else(|| ranks.get(&rc))
+                .copied()
+                .unwrap_or(usize::MAX)
         });
+    }
+    if !city.corridor_groups.is_empty() {
+        if let Some(root) = payload.as_object_mut() {
+            root.insert(
+                "corridor_groups".into(),
+                Value::Array(
+                    city.corridor_groups
+                        .iter()
+                        .cloned()
+                        .map(Value::String)
+                        .collect(),
+                ),
+            );
+        }
     }
 }
 
@@ -1132,6 +1309,17 @@ pub fn apply_stop_overrides(payload: &mut Value, data: &AdminData, pref: &str) {
             }
         }
     }
+    if !city.bold_stops.is_empty() {
+        let bold: HashSet<&str> = city.bold_stops.iter().map(String::as_str).collect();
+        for row in arr.iter_mut() {
+            let id = row.get("sh_id").map(value_string).unwrap_or_default();
+            if bold.contains(id.as_str()) {
+                if let Some(obj) = row.as_object_mut() {
+                    obj.insert("bold".into(), Value::Bool(true));
+                }
+            }
+        }
+    }
 }
 
 fn toward_matches_leg(custom_tw: &str, target_tw: &str) -> bool {
@@ -1146,12 +1334,14 @@ fn toward_matches_leg(custom_tw: &str, target_tw: &str) -> bool {
     min_len >= 4 && (t_lc.contains(&c_lc) || c_lc.contains(&t_lc))
 }
 
-pub fn apply_leg_stop_overrides(
+pub fn apply_leg_stop_overrides_full(
     payload: &mut Value,
     data: &AdminData,
     pref: &str,
     kor: &str,
+    dir: &str,
     want_toward: &str,
+    raw_stops: &[Value],
 ) {
     let Some(city) = data.cities.get(pref) else {
         return;
@@ -1173,13 +1363,20 @@ pub fn apply_leg_stop_overrides(
         }
     }
     let target_kor = norm_code(kor);
+    let upstream_key = norm_code(&upstream_kor_for(data, pref, kor));
+    let mut match_codes = HashSet::new();
+    match_codes.insert(target_kor.clone());
+    match_codes.insert(upstream_key.clone());
+    if let Some(alias) = renames.get(&upstream_key) {
+        match_codes.insert(norm_code(alias));
+    }
     let target_tw = want_toward.trim();
     for custom in &city.added_stops {
-        let serves = norm_code(&custom.kor) == target_kor
+        let serves = match_codes.contains(&norm_code(&custom.kor))
             || custom
                 .in_koridor
                 .split(['|', ','])
-                .any(|c| norm_code(c) == target_kor);
+                .any(|c| match_codes.contains(&norm_code(c)));
         if !serves {
             arr.retain(|row| {
                 row.get("sh_id").map(value_string).as_deref() != Some(custom.sh_id.as_str())
@@ -1213,6 +1410,72 @@ pub fn apply_leg_stop_overrides(
                 }
                 arr.push(val);
             }
+        }
+    }
+
+    let custom_order = city
+        .leg_stop_orders
+        .get(&format!("{upstream_key}|{dir}"))
+        .or_else(|| city.leg_stop_orders.get(&format!("{target_kor}|{dir}")));
+    let has_custom_order = if let Some(order_ids) = custom_order {
+        if order_ids.is_empty() {
+            false
+        } else {
+            let mut by_id: HashMap<String, Value> = HashMap::new();
+            for row in raw_stops {
+                let id = row.get("sh_id").map(value_string).unwrap_or_default();
+                if !id.is_empty() && !removed.contains(id.as_str()) {
+                    by_id.entry(id).or_insert_with(|| row.clone());
+                }
+            }
+            for custom in &city.added_stops {
+                if !removed.contains(custom.sh_id.as_str()) {
+                    if let Ok(val) = serde_json::to_value(custom) {
+                        by_id.insert(custom.sh_id.clone(), val);
+                    }
+                }
+            }
+            for row in arr.iter() {
+                let id = row.get("sh_id").map(value_string).unwrap_or_default();
+                if !id.is_empty() {
+                    by_id.insert(id, row.clone());
+                }
+            }
+            let mut reordered: Vec<Value> = Vec::with_capacity(order_ids.len());
+            for id in order_ids {
+                if let Some(row) = by_id.get(id) {
+                    let mut cloned = row.clone();
+                    if !renames.is_empty() {
+                        rewrite_stop_corridors(&mut cloned, &renames);
+                    }
+                    reordered.push(cloned);
+                }
+            }
+            if reordered.is_empty() {
+                false
+            } else {
+                *arr = reordered;
+                true
+            }
+        }
+    } else {
+        false
+    };
+
+    if !city.bold_stops.is_empty() {
+        let bold: HashSet<&str> = city.bold_stops.iter().map(String::as_str).collect();
+        for row in arr.iter_mut() {
+            let id = row.get("sh_id").map(value_string).unwrap_or_default();
+            if bold.contains(id.as_str()) {
+                if let Some(obj) = row.as_object_mut() {
+                    obj.insert("bold".into(), Value::Bool(true));
+                }
+            }
+        }
+    }
+    if has_custom_order {
+        if let Some(root) = payload.as_object_mut() {
+            root.insert("custom_order".into(), Value::Bool(true));
         }
     }
 }
@@ -1251,6 +1514,7 @@ mod tests {
                         pref: "3501".into(),
                         points_a: None,
                         points_b: Some("encoded_b".into()),
+                        group: None,
                     },
                     CustomCorridor {
                         id: "custom-k1".into(),
@@ -1265,10 +1529,14 @@ mod tests {
                         pref: "3501".into(),
                         points_a: Some("abc".into()),
                         points_b: None,
+                        group: None,
                     },
                 ],
                 removed_corridors: vec!["FD2".into()],
                 corridor_order: vec!["K1".into(), "S1".into()],
+                corridor_groups: vec![],
+                leg_stop_orders: HashMap::new(),
+                bold_stops: vec![],
                 added_stops: vec![],
                 removed_stops: vec![],
                 added_buses: vec![],
@@ -1309,6 +1577,181 @@ mod tests {
         assert_eq!(list[1]["sort_order"], 1);
     }
 
+    #[tokio::test]
+    async fn colliding_renames_stay_independent_and_support_stop_order_and_bold() {
+        let dir = std::env::temp_dir().join(format!(
+            "manabus_collide_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = AdminStore::load_with_gist(dir.join("overrides.json"), None).await;
+        for (id, src, name) in [
+            ("edit-5-mlg1", "MLG1", "Malang 1"),
+            ("edit-5-jtm1", "JTM1", "Jatim 1"),
+        ] {
+            store
+                .upsert_corridor(
+                    "5",
+                    CustomCorridor {
+                        id: id.into(),
+                        kor: "1".into(),
+                        source_kor: Some(src.into()),
+                        route_name: name.into(),
+                        via: None,
+                        origin: "A".into(),
+                        toward: "B".into(),
+                        jam_operasional: None,
+                        color: "#111111".into(),
+                        pref: "5".into(),
+                        points_a: None,
+                        points_b: None,
+                        group: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let ov = store
+            .set_leg_stop_order("5", "MLG1", "a", vec!["TOW".into(), "TIJ".into(), "TOW".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            ov.leg_stop_orders.get("MLG1|a").cloned().unwrap(),
+            vec!["TOW", "TIJ", "TOW"]
+        );
+        let ov = store.set_stop_bold("5", "TIJ", true).await.unwrap();
+        assert_eq!(ov.bold_stops, vec!["TIJ"]);
+
+        let data = store.snapshot().await;
+        let mut cor_payload = json!({
+            "data": [
+                { "id": "323", "kor": "JTM1", "route_name": "Orig JTM", "color": "#36780a" },
+                { "id": "378", "kor": "MLG1", "route_name": "Orig MLG", "color": "#0849c0" }
+            ]
+        });
+        apply_corridor_overrides(&mut cor_payload, &data, "5");
+        let list = cor_payload["data"].as_array().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["kor"], "1");
+        assert_eq!(list[0]["source_kor"], "JTM1");
+        assert_eq!(list[0]["route_name"], "Jatim 1");
+        assert_eq!(list[1]["kor"], "1");
+        assert_eq!(list[1]["source_kor"], "MLG1");
+        assert_eq!(list[1]["route_name"], "Malang 1");
+
+        let mut leg_payload = json!({
+            "data": [
+                { "sh_id": "TOW", "sh_name": "TOW", "sh_lat": -7.2, "sh_lng": 112.6, "kor": "MLG1", "in_koridor": "MLG1" },
+                { "sh_id": "TOW", "sh_name": "TOW", "sh_lat": -7.2, "sh_lng": 112.6, "kor": "MLG1", "in_koridor": "MLG1" },
+                { "sh_id": "TIJ", "sh_name": "TIJ", "sh_lat": -7.3, "sh_lng": 112.7, "kor": "MLG1", "in_koridor": "MLG1" }
+            ]
+        });
+        apply_leg_stop_overrides_full(&mut leg_payload, &data, "5", "MLG1", "a", "B", &[]);
+        assert_eq!(leg_payload["custom_order"], true);
+        let stops = leg_payload["data"].as_array().unwrap();
+        assert_eq!(stops.len(), 3);
+        assert_eq!(stops[0]["sh_id"], "TOW");
+        assert_eq!(stops[1]["sh_id"], "TIJ");
+        assert_eq!(stops[1]["bold"], true);
+        assert_eq!(stops[2]["sh_id"], "TOW");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn corridor_groups_and_explicit_empty_group() {
+        let dir = std::env::temp_dir().join(format!(
+            "manabus_groups_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = AdminStore::load_with_gist(dir.join("overrides.json"), None).await;
+        let updated = store
+            .set_corridor_groups(
+                "5",
+                vec![
+                    "Malang Raya".into(),
+                    "Tapal Kuda".into(),
+                    "tapal kuda".into(),
+                    "  Madura  ".into(),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.corridor_groups, vec!["Tapal Kuda", "Madura"]);
+
+        let ov = store
+            .upsert_corridor(
+                "5",
+                CustomCorridor {
+                    id: "mlg1".into(),
+                    kor: "M1".into(),
+                    source_kor: Some("MLG1".into()),
+                    route_name: "Malang 1".into(),
+                    via: None,
+                    origin: "A".into(),
+                    toward: "B".into(),
+                    jam_operasional: None,
+                    color: "#0849c0".into(),
+                    pref: "5".into(),
+                    points_a: None,
+                    points_b: None,
+                    group: Some("".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ov.corridor_groups, vec!["Tapal Kuda", "Madura"]);
+
+        let ov = store
+            .upsert_corridor(
+                "5",
+                CustomCorridor {
+                    id: "c1".into(),
+                    kor: "TK1".into(),
+                    source_kor: None,
+                    route_name: "Tapal Kuda 1".into(),
+                    via: None,
+                    origin: "X".into(),
+                    toward: "Y".into(),
+                    jam_operasional: None,
+                    color: "#0284c7".into(),
+                    pref: "5".into(),
+                    points_a: None,
+                    points_b: None,
+                    group: Some("Madiun Raya".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ov.corridor_groups,
+            vec!["Tapal Kuda", "Madura", "Madiun Raya"]
+        );
+
+        let data = store.snapshot().await;
+        let mut payload = serde_json::json!({
+            "data": [
+                { "id": "378", "kor": "MLG1", "route_name": "Malang", "color": "#0849c0" }
+            ]
+        });
+        apply_corridor_overrides(&mut payload, &data, "5");
+        assert_eq!(payload["data"][0]["kor"], "M1");
+        assert_eq!(payload["data"][0]["group"], "");
+        assert_eq!(
+            payload["corridor_groups"],
+            serde_json::json!(["Tapal Kuda", "Madura", "Madiun Raya"])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn stop_overrides_add_hide_and_rename() {
         let mut data = AdminData::default();
@@ -1328,9 +1771,13 @@ mod tests {
                     pref: "1".into(),
                     points_a: None,
                     points_b: None,
+                    group: None,
                 }],
                 removed_corridors: vec![],
                 corridor_order: vec![],
+                corridor_groups: vec![],
+                leg_stop_orders: HashMap::new(),
+                bold_stops: vec![],
                 added_stops: vec![CustomStop {
                     sh_id: "custom-1".into(),
                     sh_name: "Halte Baru".into(),
@@ -1389,6 +1836,7 @@ mod tests {
                     pref: "3501".into(),
                     points_a: None,
                     points_b: None,
+                    group: None,
                 },
             )
             .await
@@ -1497,7 +1945,7 @@ mod tests {
                 { "sh_id": "0044688", "sh_name": "Ngabean", "sh_lat": "-7.803712", "sh_lng": "110.356239", "kor": "1B", "in_koridor": "10|1B", "toward": "Halte Ngabean" }
             ]
         });
-        apply_leg_stop_overrides(&mut leg_to_ngabean, &data, "1", "1B", "Halte Ngabean 1");
+        apply_leg_stop_overrides_full(&mut leg_to_ngabean, &data, "1", "1B", "a", "Halte Ngabean 1", &[]);
         let list_a = leg_to_ngabean["data"].as_array().unwrap();
         assert_eq!(list_a.len(), 2);
         assert_eq!(list_a[0]["sh_id"], "0044688");
@@ -1512,7 +1960,7 @@ mod tests {
                 { "sh_id": "0044688", "sh_name": "Ngabean", "sh_lat": "-7.803712", "sh_lng": "110.356239", "kor": "1B", "in_koridor": "10|1B", "toward": "Bandara Adi Sutjipto" }
             ]
         });
-        apply_leg_stop_overrides(&mut leg_from_ngabean, &data, "1", "1B", "Bandara Adi Sutjipto");
+        apply_leg_stop_overrides_full(&mut leg_from_ngabean, &data, "1", "1B", "b", "Bandara Adi Sutjipto", &[]);
         let list_b = leg_from_ngabean["data"].as_array().unwrap();
         assert_eq!(list_b.len(), 1);
         assert_eq!(list_b[0]["sh_id"], "0044688");
@@ -1539,6 +1987,7 @@ mod tests {
                         pref: "3501".into(),
                         points_a: None,
                         points_b: None,
+                        group: None,
                     },
                     CustomCorridor {
                         id: "fd2".into(),
@@ -1553,6 +2002,7 @@ mod tests {
                         pref: "3501".into(),
                         points_a: None,
                         points_b: None,
+                        group: None,
                     },
                 ],
                 ..Default::default()
@@ -1577,7 +2027,7 @@ mod tests {
         ];
 
         assert_eq!(
-            resolve_upstream_leg_endpoints(
+            resolve_upstream_leg_endpoints_with_dir(
                 &raw_corridors,
                 &data,
                 "3501",
@@ -1588,11 +2038,12 @@ mod tests {
             (
                 "R2".into(),
                 "Halte Kejawan Putih Tambak".into(),
-                "Halte Unesa".into()
+                "Halte Unesa".into(),
+                "a"
             )
         );
         assert_eq!(
-            resolve_upstream_leg_endpoints(
+            resolve_upstream_leg_endpoints_with_dir(
                 &raw_corridors,
                 &data,
                 "3501",
@@ -1603,11 +2054,12 @@ mod tests {
             (
                 "R2".into(),
                 "Halte Unesa".into(),
-                "Halte Kejawan Putih Tambak".into()
+                "Halte Kejawan Putih Tambak".into(),
+                "b"
             )
         );
         assert_eq!(
-            resolve_upstream_leg_endpoints(
+            resolve_upstream_leg_endpoints_with_dir(
                 &raw_corridors,
                 &data,
                 "3501",
@@ -1618,11 +2070,12 @@ mod tests {
             (
                 "FD2".into(),
                 "Park and Ride Mayjen Sungkono".into(),
-                "Halte Balai Kota Surabaya".into()
+                "Halte Balai Kota Surabaya".into(),
+                "a"
             )
         );
         assert_eq!(
-            resolve_upstream_leg_endpoints(
+            resolve_upstream_leg_endpoints_with_dir(
                 &raw_corridors,
                 &data,
                 "3501",
@@ -1633,7 +2086,8 @@ mod tests {
             (
                 "FD5".into(),
                 "Park and Ride Mayjen Sungkono".into(),
-                "Halte RS Bhakti Dharma Husada ".into()
+                "Halte RS Bhakti Dharma Husada ".into(),
+                "b"
             )
         );
     }
@@ -1768,5 +2222,164 @@ mod tests {
             extract_gist_content(&truncated_payload, "missing.json"),
             None
         );
+    }
+
+    #[test]
+    fn resolves_leg_endpoints_with_accurate_direction_flag() {
+        let mut data = AdminData::default();
+        data.cities.insert(
+            "3501".into(),
+            CityOverrides {
+                added_corridors: vec![CustomCorridor {
+                    id: "edit-r2".into(),
+                    kor: "2".into(),
+                    source_kor: Some("R2".into()),
+                    route_name: "Kejawan-UNESA".into(),
+                    via: None,
+                    origin: "Kejawan".into(),
+                    toward: "UNESA".into(),
+                    jam_operasional: None,
+                    color: "#009973".into(),
+                    pref: "3501".into(),
+                    points_a: None,
+                    points_b: None,
+                    group: None,
+                }],
+                ..Default::default()
+            },
+        );
+        let raw_corridors = vec![json!({
+            "kor": "R2",
+            "origin": "Halte Kejawan Putih",
+            "toward": "Halte Unesa"
+        })];
+
+        assert_eq!(
+            resolve_upstream_leg_endpoints_with_dir(
+                &raw_corridors,
+                &data,
+                "3501",
+                "R2",
+                "Kejawan",
+                "UNESA"
+            ),
+            (
+                "R2".into(),
+                "Halte Kejawan Putih".into(),
+                "Halte Unesa".into(),
+                "a"
+            )
+        );
+        assert_eq!(
+            resolve_upstream_leg_endpoints_with_dir(
+                &raw_corridors,
+                &data,
+                "3501",
+                "R2",
+                "UNESA",
+                "Kejawan"
+            ),
+            (
+                "R2".into(),
+                "Halte Unesa".into(),
+                "Halte Kejawan Putih".into(),
+                "b"
+            )
+        );
+    }
+
+    #[test]
+    fn custom_leg_stop_order_reorders_duplicates_omits_extras_and_marks_bold() {
+        let mut data = AdminData::default();
+        let mut leg_stop_orders = HashMap::new();
+        leg_stop_orders.insert(
+            "FD8|a".into(),
+            vec!["tow".into(), "tij".into(), "tow".into()],
+        );
+        leg_stop_orders.insert("FD8|b".into(), vec!["tij".into(), "tow".into()]);
+        data.cities.insert(
+            "3501".into(),
+            CityOverrides {
+                leg_stop_orders,
+                bold_stops: vec!["tij".into()],
+                ..Default::default()
+            },
+        );
+
+        let raw_stops = vec![
+            json!({ "sh_id": "tow", "sh_name": "TOW", "kor": "FD8" }),
+            json!({ "sh_id": "tij", "sh_name": "TIJ", "kor": "FD8" }),
+            json!({ "sh_id": "extra", "sh_name": "Extra", "kor": "FD8" }),
+        ];
+
+        let mut payload_a = json!({
+            "data": [
+                { "sh_id": "tow", "sh_name": "TOW", "kor": "FD8" },
+                { "sh_id": "tow", "sh_name": "TOW", "kor": "FD8" },
+                { "sh_id": "tij", "sh_name": "TIJ", "kor": "FD8" },
+                { "sh_id": "extra", "sh_name": "Extra", "kor": "FD8" }
+            ]
+        });
+        apply_leg_stop_overrides_full(&mut payload_a, &data, "3501", "FD8", "a", "UNESA", &raw_stops);
+        assert_eq!(payload_a["custom_order"], true);
+        let ids_a: Vec<&str> = payload_a["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["sh_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids_a, vec!["tow", "tij", "tow"]);
+        assert_eq!(payload_a["data"][1]["bold"], true);
+        assert!(payload_a["data"][0].get("bold").is_none());
+
+        let mut payload_b = json!({
+            "data": [
+                { "sh_id": "tow", "sh_name": "TOW", "kor": "FD8" },
+                { "sh_id": "tij", "sh_name": "TIJ", "kor": "FD8" },
+                { "sh_id": "extra", "sh_name": "Extra", "kor": "FD8" }
+            ]
+        });
+        apply_leg_stop_overrides_full(&mut payload_b, &data, "3501", "FD8", "b", "TOW", &raw_stops);
+        assert_eq!(payload_b["custom_order"], true);
+        let ids_b: Vec<&str> = payload_b["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["sh_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids_b, vec!["tij", "tow"]);
+        assert_eq!(payload_b["data"][0]["bold"], true);
+    }
+
+    #[tokio::test]
+    async fn duplicate_custom_stops_with_same_name_get_unique_ids() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("suroboyo-dup-stop-{nanos}.json"));
+        let store = AdminStore::load(path.clone()).await;
+
+        let make_stop = || CustomStop {
+            sh_id: String::new(),
+            sh_name: "Halte Kembar".into(),
+            sh_lat: -7.25,
+            sh_lng: 112.75,
+            kor: "R1".into(),
+            in_koridor: "R1".into(),
+            color_koridor: "#ff0000".into(),
+            color: "#ff0000".into(),
+            toward: "Purabaya".into(),
+        };
+
+        let ov1 = store.upsert_stop("3501", make_stop()).await.unwrap();
+        let ov2 = store.upsert_stop("3501", make_stop()).await.unwrap();
+        assert_eq!(ov1.added_stops.len(), 1);
+        assert_eq!(ov2.added_stops.len(), 2);
+        assert_ne!(ov2.added_stops[0].sh_id, ov2.added_stops[1].sh_id);
+        assert_eq!(ov2.added_stops[0].sh_name, "Halte Kembar");
+        assert_eq!(ov2.added_stops[1].sh_name, "Halte Kembar");
+
+        let _ = std::fs::remove_file(&path);
     }
 }

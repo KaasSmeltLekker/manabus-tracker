@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { storeToRefs } from "pinia";
-import { goBackOrHome } from "../router";
+import { goBackOrHome, goCorridor } from "../router";
 import {
   computeStopArrivals,
   contrastText,
-  corridorBadgeLabel,
+  corridorBadgeForKey,
   stopServingCorridors,
   useBusStore,
 } from "../stores/buses";
@@ -95,14 +95,16 @@ function formatDistance(meters: number): string {
 
       <div v-if="servingBadges.length > 0" class="stop-badges-row">
         <div class="badge-list">
-          <span
+          <button
             v-for="b in servingBadges"
             :key="b.code"
+            type="button"
             class="route-pill"
             :style="{ background: b.color, color: contrastText(b.color) }"
+            @click="goCorridor(b.code, b.city)"
           >
-            {{ corridorBadgeLabel(b.code) }}
-          </span>
+            {{ corridorBadgeForKey(corridors, b.code) }}
+          </button>
         </div>
       </div>
     </div>
@@ -141,7 +143,7 @@ function formatDistance(meters: number): string {
                 color: contrastText(item.corridorColor),
               }"
             >
-              {{ corridorBadgeLabel(item.corridor) }}
+              {{ corridorBadgeForKey(corridors, item.corridor) }}
             </span>
 
             <span class="arrival-eta">
@@ -261,6 +263,9 @@ function formatDistance(meters: number): string {
   min-width: 0;
 }
 .route-pill {
+  appearance: none;
+  border: none;
+  font-family: inherit;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -272,6 +277,14 @@ function formatDistance(meters: number): string {
   font-size: 0.72rem;
   font-weight: 700;
   line-height: 1;
+  cursor: pointer;
+  transition: opacity 140ms ease, transform 120ms ease;
+}
+.route-pill:hover {
+  opacity: 0.9;
+}
+.route-pill:active {
+  transform: scale(0.95);
 }
 .arrival-scroll {
   flex: 1;

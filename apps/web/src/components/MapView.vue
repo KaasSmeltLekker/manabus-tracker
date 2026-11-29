@@ -12,7 +12,7 @@ import { goCorridor } from "../router";
 import { theme, type ThemeMode } from "../theme";
 import {
   contrastText,
-  corridorBadgeLabel,
+  corridorBadgeForKey,
   formatIdleAge,
   formatStopLabel,
   lookupCorridorValue,
@@ -186,7 +186,8 @@ function arrowIcon(color: string, heading: number, stale: boolean): L.DivIcon {
 
 function tooltip(b: Bus, color: string): string {
   const code = busDisplayCorridor(b);
-  const head = `<div class="bus-tip-head"><span class="bus-tip-badge" style="background:${color};color:${contrastText(color)}">${esc(corridorBadgeLabel(code || "?"))}</span><span class="bus-tip-name">${esc(b.name ?? "")}</span></div>`;
+  const badge = code ? corridorBadgeForKey(corridors.value, code) : "?";
+  const head = `<div class="bus-tip-head"><span class="bus-tip-badge" style="background:${color};color:${contrastText(color)}">${esc(badge)}</span><span class="bus-tip-name">${esc(b.name ?? "")}</span></div>`;
   const toward = b.toward
     ? `<div class="bus-tip-toward">${esc(formatStopLabel(b.toward))}</div>`
     : "";
@@ -208,7 +209,7 @@ function tooltip(b: Bus, color: string): string {
 }
 
 function routeTooltip(line: CorridorLine): string {
-  const head = `<div class="bus-tip-head"><span class="bus-tip-badge" style="background:${line.color};color:${contrastText(line.color)}">${esc(corridorBadgeLabel(line.code))}</span><span class="bus-tip-name">${esc(line.name)}</span></div>`;
+  const head = `<div class="bus-tip-head"><span class="bus-tip-badge" style="background:${line.color};color:${contrastText(line.color)}">${esc(corridorBadgeForKey(corridors.value, line.code))}</span><span class="bus-tip-name">${esc(line.name)}</span></div>`;
   const via = line.via ? `<div class="bus-tip-toward">${esc(line.via)}</div>` : "";
   return `${head}${via}`;
 }
@@ -227,11 +228,17 @@ function buildStopPopup(stop: BusStop, colorMap: Record<string, string>): HTMLEl
     const row = document.createElement("div");
     row.className = "stop-popup-badges";
     for (const badge of badges) {
-      const chip = document.createElement("span");
-      chip.className = "bus-tip-badge";
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "bus-tip-badge stop-popup-badge-btn";
       chip.style.background = badge.color;
       chip.style.color = contrastText(badge.color);
-      chip.textContent = corridorBadgeLabel(badge.code);
+      chip.textContent = corridorBadgeForKey(corridors.value, badge.code);
+      chip.addEventListener("click", (e) => {
+        e.stopPropagation();
+        map?.closePopup();
+        goCorridor(badge.code, badge.city);
+      });
       row.appendChild(chip);
     }
     wrap.appendChild(row);
