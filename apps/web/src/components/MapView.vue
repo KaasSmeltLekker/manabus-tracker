@@ -445,7 +445,8 @@ function updateActiveStopMarkerStyle() {
     const prevMarker = stopMarkers.get(styledActiveStopId);
     const prevStop = visibleStops.value.find((s) => s.sh_id === styledActiveStopId);
     if (prevMarker && prevStop) {
-      const style = stopStyleFor(false, filtered, touch, activeColor ?? prevStop.color);
+      const stroke = props.mode === "all" ? "#111111" : (activeColor ?? prevStop.color);
+      const style = stopStyleFor(false, filtered, touch, stroke);
       prevMarker.setRadius(style.radius);
       prevMarker.setStyle({
         color: style.color,
@@ -459,7 +460,8 @@ function updateActiveStopMarkerStyle() {
     const nextMarker = stopMarkers.get(nextId);
     const nextStop = visibleStops.value.find((s) => s.sh_id === nextId);
     if (nextMarker && nextStop) {
-      const style = stopStyleFor(true, filtered, touch, activeColor ?? nextStop.color);
+      const stroke = props.mode === "all" ? "#111111" : (activeColor ?? nextStop.color);
+      const style = stopStyleFor(true, filtered, touch, stroke);
       nextMarker.setRadius(style.radius);
       nextMarker.setStyle({
         color: style.color,
@@ -515,7 +517,8 @@ function syncStops() {
   for (const stop of visibleStops.value) {
     if (stopMarkers.has(stop.sh_id)) continue;
     const isActive = props.activeStopId === stop.sh_id;
-    const style = stopStyleFor(isActive, filtered, touch, activeColor ?? stop.color);
+    const stroke = props.mode === "all" ? "#111111" : (activeColor ?? stop.color);
+    const style = stopStyleFor(isActive, filtered, touch, stroke);
     const marker = L.circleMarker([stop.lat, stop.lng], {
       pane: "stopsPane",
       renderer: stopRenderer,
