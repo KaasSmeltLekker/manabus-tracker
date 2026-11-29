@@ -124,19 +124,52 @@ function warmCity(city: CityId) {
           </span>
         </button>
 
-        <button type="button" class="city-btn city-semarang soon" disabled aria-disabled="true">
-          <span class="city-name">Semarang</span>
-          <span class="soon-badge">Segera hadir</span>
+        <button
+          type="button"
+          class="city-btn city-semarang"
+          @mouseenter="warmCity('semarang')"
+          @focus="warmCity('semarang')"
+          @touchstart.passive="warmCity('semarang')"
+          @click="goCity('semarang')"
+        >
+          <span class="city-top">
+            <span class="city-name">Semarang</span>
+            <svg class="city-chevron" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M7.5 5l5 5-5 5" />
+            </svg>
+          </span>
         </button>
 
-        <button type="button" class="city-btn city-solo soon" disabled aria-disabled="true">
-          <span class="city-name">Solo</span>
-          <span class="soon-badge">Segera hadir</span>
+        <button
+          type="button"
+          class="city-btn city-solo"
+          @mouseenter="warmCity('solo')"
+          @focus="warmCity('solo')"
+          @touchstart.passive="warmCity('solo')"
+          @click="goCity('solo')"
+        >
+          <span class="city-top">
+            <span class="city-name">Solo</span>
+            <svg class="city-chevron" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M7.5 5l5 5-5 5" />
+            </svg>
+          </span>
         </button>
 
-        <button type="button" class="city-btn city-banyumas soon" disabled aria-disabled="true">
-          <span class="city-name">Banyumas</span>
-          <span class="soon-badge">Segera hadir</span>
+        <button
+          type="button"
+          class="city-btn city-banyumas"
+          @mouseenter="warmCity('banyumas')"
+          @focus="warmCity('banyumas')"
+          @touchstart.passive="warmCity('banyumas')"
+          @click="goCity('banyumas')"
+        >
+          <span class="city-top">
+            <span class="city-name">Banyumas</span>
+            <svg class="city-chevron" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M7.5 5l5 5-5 5" />
+            </svg>
+          </span>
         </button>
       </div>
 
@@ -302,14 +335,44 @@ function warmCity(city: CityId) {
   background: #ea580c;
   border-color: transparent;
 }
+.city-semarang {
+  background: #b91c1c;
+  border-color: transparent;
+}
+.city-semarang:hover:not(:disabled) {
+  background: #dc2626;
+  border-color: transparent;
+}
+.city-solo {
+  background: #0f766e;
+  border-color: transparent;
+}
+.city-solo:hover:not(:disabled) {
+  background: #0d9488;
+  border-color: transparent;
+}
+.city-banyumas {
+  background: #0284c7;
+  border-color: transparent;
+}
+.city-banyumas:hover:not(:disabled) {
+  background: #0ea5e9;
+  border-color: transparent;
+}
 .city-bandung .city-name,
 .city-jatim .city-name,
-.city-bali .city-name {
+.city-bali .city-name,
+.city-semarang .city-name,
+.city-solo .city-name,
+.city-banyumas .city-name {
   color: #ffffff;
 }
 .city-bandung .city-chevron,
 .city-jatim .city-chevron,
-.city-bali .city-chevron {
+.city-bali .city-chevron,
+.city-semarang .city-chevron,
+.city-solo .city-chevron,
+.city-banyumas .city-chevron {
   color: rgba(255, 255, 255, 0.88);
 }
 .city-top {
