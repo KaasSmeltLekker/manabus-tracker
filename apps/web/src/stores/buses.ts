@@ -193,6 +193,13 @@ function moveStopBefore(stops: BusStop[], moveId: string, anchorId: string): voi
   stops.splice(anchorIdx, 0, item);
 }
 
+function insertStopBefore(stops: BusStop[], newStop: BusStop, anchorId: string): void {
+  if (stops.some((s) => s.sh_id === newStop.sh_id)) return;
+  const anchorIdx = stops.findIndex((s) => s.sh_id === anchorId);
+  if (anchorIdx < 0) return;
+  stops.splice(anchorIdx, 0, newStop);
+}
+
 function insertStopAfter(stops: BusStop[], newStop: BusStop, anchorId: string): void {
   if (stops.some((s) => s.sh_id === newStop.sh_id)) return;
   const anchorIdx = stops.findIndex((s) => s.sh_id === anchorId);
@@ -259,8 +266,9 @@ function normalizeLegStops(
     return out;
   }
   if (normCode === "FD8" && dir === "a") {
-    const tow = stops.find((s) => s.sh_id === "0043756") ?? T_O_W_FD8;
-    const out = stops[0]?.sh_id === "0043756" ? [...stops] : [tow, ...stops];
+    const cleaned = stops.filter((s) => s.sh_id !== "0044472");
+    const tow = cleaned.find((s) => s.sh_id === "0043756") ?? T_O_W_FD8;
+    const out = cleaned[0]?.sh_id === "0043756" ? [...cleaned] : [tow, ...cleaned];
     if (!out.some((s) => s.sh_id === TAMBAK_SARIOSO_B_FD8.sh_id)) {
       let lastTowIdx = -1;
       for (let i = out.length - 1; i >= 0; i--) {
@@ -313,7 +321,8 @@ function normalizeLegStops(
   const out = [...stops];
   moveStopAfter(out, "0043744", "0043421");
   moveStopAfter(out, "0040353", "0043744");
-  return replaceStop(out, "0043744", HALTE_BANDA_A_FD7);
+  insertStopBefore(out, HALTE_BANDA_A_FD7, "0043421");
+  return out;
 }
 
 function insertStopsAlongPolyline(
@@ -500,11 +509,13 @@ function buildNormalizedStops(rows: RawStop[], pref: string): BusStop[] {
   let filtered = stops;
   if (pref === "3501") {
     const hasR1Blauran = stops.some((s) => s.sh_id === "0043723");
-    filtered = (hasR1Blauran ? stops.filter((s) => s.sh_id !== "0043711") : stops).map((s) =>
-      s.sh_id === "0040427"
-        ? markRaw({ ...s, toward: "Park and Ride Mayjen Sungkono" })
-        : s,
-    );
+    filtered = stops
+      .filter((s) => s.sh_id !== "0044472" && (!hasR1Blauran || s.sh_id !== "0043711"))
+      .map((s) =>
+        s.sh_id === "0040427"
+          ? markRaw({ ...s, toward: "Park and Ride Mayjen Sungkono" })
+          : s,
+      );
     const syntheticPairs: [string, BusStop][] = [
       ["0042420", SIMO_KATRUNGAN_A],
       ["0043398", APARTEMEN_PUNCAK_KERTAJAYA_A_FD11],
