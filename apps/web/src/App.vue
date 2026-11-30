@@ -82,13 +82,18 @@ function onPopupKeyDown(ev: KeyboardEvent) {
   }
 }
 
+type SheetState = "open" | "peek" | "collapsed";
+
 const focusBus = ref<{ id: string; seq: number } | null>(null);
 const focusStop = ref<{ id: string; seq: number } | null>(null);
 const activeBusId = ref<string | null>(null);
-const sheetCollapsed = ref(false);
+const sheetEl = ref<HTMLElement | null>(null);
+const sheetState = ref<SheetState>("open");
+const sheetCollapsed = computed(() => sheetState.value === "collapsed");
 const sheetDragging = ref(false);
 const sheetDragY = ref(0);
 let dragStartY = 0;
+let dragBaseOffset = 0;
 let dragStartTime = 0;
 let dragPointerId: number | null = null;
 let suppressSheetClick = false;
@@ -111,6 +116,31 @@ function onResize() {
   viewportHeight.value = window.innerHeight;
 }
 
+function getSheetFullHeight(): number {
+  return sheetEl.value?.offsetHeight || Math.round(viewportHeight.value * 0.55);
+}
+
+function getSheetPeekHeight(fullHeight = getSheetFullHeight()): number {
+  if (currentRoute.value.name === "corridor" && sheetEl.value) {
+    const metaRow = sheetEl.value.querySelector(".meta-row");
+    if (metaRow) {
+      const measured =
+        metaRow.getBoundingClientRect().bottom -
+        sheetEl.value.getBoundingClientRect().top +
+        14;
+      if (Number.isFinite(measured) && measured > 80) {
+        return Math.min(Math.round(measured), Math.max(120, fullHeight - 50));
+      }
+    }
+    return Math.min(186, Math.max(120, fullHeight - 50));
+  }
+  return Math.min(112, Math.max(88, fullHeight - 50));
+}
+
+function getSheetPeekOffset(fullHeight = getSheetFullHeight()): number {
+  return Math.max(0, fullHeight - getSheetPeekHeight(fullHeight));
+}
+
 const mobileBottomInset = computed(() => {
   if (
     isDesktop.value ||
@@ -120,6 +150,9 @@ const mobileBottomInset = computed(() => {
     sheetCollapsed.value
   ) {
     return 0;
+  }
+  if (sheetState.value === "peek") {
+    return getSheetPeekHeight();
   }
   return Math.round(viewportHeight.value * 0.55);
 });
@@ -135,42 +168,82 @@ const activeCorridorColor = computed(() => {
   );
 });
 
-const sheetStyle = computed(() =>
-  !sheetCollapsed.value && sheetDragY.value > 0
-    ? { transform: `translateY(${sheetDragY.value}px)` }
-    : undefined,
-);
+const sheetStyle = computed(() => {
+  if (sheetDragging.value) {
+    return { transform: `translateY(${sheetDragY.value}px)` };
+  }
+  if (sheetState.value === "peek") {
+    return { transform: `translateY(${getSheetPeekOffset()}px)` };
+  }
+  return undefined;
+});
+
+const mobileShellStyle = computed(() => {
+  if (sheetCollapsed.value) {
+    return { "--sheet-visible-height": "0px" };
+  }
+  if (sheetDragging.value) {
+    const visible = Math.max(0, Math.round(getSheetFullHeight() - sheetDragY.value));
+    return { "--sheet-visible-height": `${visible}px` };
+  }
+  if (sheetState.value === "peek") {
+    return { "--sheet-visible-height": `${getSheetPeekHeight()}px` };
+  }
+  return { "--sheet-visible-height": "55dvh" };
+});
 
 function onSheetPointerDown(e: PointerEvent) {
   if (sheetCollapsed.value) return;
+  const fullHeight = getSheetFullHeight();
+  dragBaseOffset = sheetState.value === "peek" ? getSheetPeekOffset(fullHeight) : 0;
   dragPointerId = e.pointerId;
   dragStartY = e.clientY;
   dragStartTime = performance.now();
-  sheetDragY.value = 0;
+  sheetDragY.value = dragBaseOffset;
   sheetDragging.value = true;
   (e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId);
 }
 
 function onSheetPointerMove(e: PointerEvent) {
   if (!sheetDragging.value || e.pointerId !== dragPointerId) return;
-  sheetDragY.value = Math.max(0, e.clientY - dragStartY);
+  const fullHeight = getSheetFullHeight();
+  sheetDragY.value = Math.max(0, Math.min(fullHeight, dragBaseOffset + (e.clientY - dragStartY)));
 }
 
 function onSheetPointerUp(e: PointerEvent) {
   if (!sheetDragging.value || e.pointerId !== dragPointerId) return;
-  const deltaY = Math.max(0, e.clientY - dragStartY);
+  const fullHeight = getSheetFullHeight();
+  const peekOffset = getSheetPeekOffset(fullHeight);
+  const deltaY = e.clientY - dragStartY;
+  const endOffset = Math.max(0, Math.min(fullHeight, dragBaseOffset + deltaY));
   const velocity = deltaY / Math.max(1, performance.now() - dragStartTime);
   sheetDragging.value = false;
   sheetDragY.value = 0;
   dragPointerId = null;
-  if (deltaY >= 10) {
+
+  if (Math.abs(deltaY) >= 10) {
     suppressSheetClick = true;
     setTimeout(() => {
       suppressSheetClick = false;
     }, 0);
   }
-  if (deltaY > 60 || (deltaY > 24 && velocity > 0.35)) {
-    sheetCollapsed.value = true;
+
+  if (velocity > 0.45 && deltaY > 24) {
+    sheetState.value =
+      dragBaseOffset === 0 && endOffset <= peekOffset + 55 ? "peek" : "collapsed";
+  } else if (velocity < -0.35 && deltaY < -20) {
+    sheetState.value = "open";
+  } else {
+    const dOpen = Math.abs(endOffset - 0);
+    const dPeek = Math.abs(endOffset - peekOffset);
+    const dCollapsed = Math.abs(endOffset - fullHeight);
+    if (dOpen <= dPeek && dOpen <= dCollapsed) {
+      sheetState.value = "open";
+    } else if (dPeek <= dCollapsed) {
+      sheetState.value = "peek";
+    } else {
+      sheetState.value = "collapsed";
+    }
   }
 }
 
@@ -182,7 +255,7 @@ function onSheetPointerCancel() {
 
 function onSheetBarClick() {
   if (suppressSheetClick) return;
-  sheetCollapsed.value = true;
+  sheetState.value = sheetState.value === "open" ? "peek" : "open";
 }
 
 function onRestorePointerDown(e: PointerEvent) {
@@ -195,14 +268,14 @@ function onRestorePointerUp(e: PointerEvent) {
     setTimeout(() => {
       suppressRestoreClick = false;
     }, 0);
-    sheetCollapsed.value = false;
+    sheetState.value = "open";
   }
   restoreStartY = null;
 }
 
 function onRestoreClick() {
   if (suppressRestoreClick) return;
-  sheetCollapsed.value = false;
+  sheetState.value = "open";
 }
 
 function onFocusBus(id: string) {
@@ -365,7 +438,7 @@ watch(
       }
     }
     activeBusId.value = null;
-    sheetCollapsed.value = false;
+    sheetState.value = "open";
     sheetDragging.value = false;
     sheetDragY.value = 0;
   },
@@ -444,7 +517,12 @@ watch(
     </aside>
   </div>
 
-  <div v-else class="shell mobile" :class="{ 'sheet-hidden': sheetCollapsed }">
+  <div
+    v-else
+    class="shell mobile"
+    :class="{ 'sheet-hidden': sheetCollapsed, 'sheet-dragging': sheetDragging }"
+    :style="mobileShellStyle"
+  >
     <BrandHeader />
     <div v-if="hasConnectedOnce && !connected" class="conn-banner" role="status">
       Koneksi terputus — menghubungkan ulang…
@@ -464,8 +542,9 @@ watch(
         />
       </div>
       <section
+        ref="sheetEl"
         class="mobile-sheet"
-        :class="{ collapsed: sheetCollapsed, dragging: sheetDragging }"
+        :class="{ peek: sheetState === 'peek', collapsed: sheetCollapsed, dragging: sheetDragging }"
         :style="sheetStyle"
         :aria-hidden="sheetCollapsed"
       >
@@ -473,7 +552,7 @@ watch(
           type="button"
           class="sheet-bar"
           :aria-expanded="!sheetCollapsed"
-          aria-label="Sembunyikan panel rute"
+          :aria-label="sheetState === 'open' ? 'Perkecil panel rute' : 'Tampilkan penuh panel rute'"
           @pointerdown="onSheetPointerDown"
           @pointermove="onSheetPointerMove"
           @pointerup="onSheetPointerUp"
@@ -620,6 +699,13 @@ watch(
   font-family: "Fira Sans";
   src: url("/fonts/FiraSans-Bold.ttf") format("truetype");
   font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "IBM Plex Sans";
+  src: url("/fonts/IBMPlexSans-Variable.ttf") format("truetype");
+  font-weight: 100 700;
   font-style: normal;
   font-display: swap;
 }
@@ -799,6 +885,7 @@ watch(
   --active-ring-bg: rgba(194, 65, 12, 0.22);
 }
 :root[data-city="semarang"] {
+  --font-ui: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
   --city-accent: #b91c1c;
   --city-accent-hover: #dc2626;
   --city-accent-fg: #ffffff;
@@ -1139,8 +1226,11 @@ button {
     padding: 1px 5px !important;
   }
   .shell.mobile .leaflet-control-attribution {
-    margin-bottom: 55dvh !important;
+    margin-bottom: var(--sheet-visible-height, 55dvh) !important;
     transition: margin-bottom 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .shell.mobile.sheet-dragging .leaflet-control-attribution {
+    transition: none;
   }
   .shell.mobile.sheet-hidden .leaflet-control-attribution {
     margin-bottom: 0 !important;

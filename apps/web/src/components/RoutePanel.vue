@@ -11,6 +11,7 @@ import {
   corridorCode,
   corridorDisplayName,
   corridorDisplayVia,
+  corridorKey,
   extraStopRoutes,
   findCorridorByCode,
   formatIdleAge,
@@ -18,6 +19,7 @@ import {
   isMergedCorridorCode,
   lookupCorridorValue,
   normalizeColor,
+  resolveCorridorAlias,
   sameCorridorCode,
   useBusStore,
   type Bus,
@@ -226,10 +228,19 @@ const stopsByCoord = computed(() => {
   return map;
 });
 
+function isCurrentCorridor(code: string): boolean {
+  const currentKey = props.code.trim().toUpperCase();
+  const activeKey = corridor.value ? corridorKey(corridor.value) : "";
+  const activeDisplay = corridor.value ? corridorCode(corridor.value) : "";
+  const resolved = resolveCorridorAlias(corridors.value, code);
+  const probes = [code, resolved].filter(Boolean);
+  const targets = [currentKey, activeKey, activeDisplay].filter(Boolean);
+  return probes.some((p) => targets.some((t) => sameCorridorCode(p, t)));
+}
+
 function otherRoutesFor(
   stop: BusStop,
 ): { code: string; color: string; linkable: boolean; city?: CityId }[] {
-  const current = props.code.trim().toUpperCase();
   const coordKey = `${stop.lat.toFixed(6)},${stop.lng.toFixed(6)}`;
   const candidates: BusStop[] = [stop];
   const byId = stopsById.value.get(stop.sh_id);
@@ -246,13 +257,15 @@ function otherRoutesFor(
     for (let i = 0; i < entry.corridors.length; i++) {
       const code = entry.corridors[i].trim().toUpperCase();
       if (!code || isMergedCorridorCode(code, store.pref)) continue;
-      if (sameCorridorCode(code, current)) continue;
-      if (!map.has(code)) {
+      if (isCurrentCorridor(code)) continue;
+      const canonical = resolveCorridorAlias(corridors.value, code) || code;
+      if (!map.has(canonical)) {
         const color =
+          lookupCorridorValue(corridorColors.value, canonical) ??
           lookupCorridorValue(corridorColors.value, code) ??
           entry.corridorColors[i] ??
           "#64748b";
-        map.set(code, { color, linkable: true });
+        map.set(canonical, { color, linkable: true });
       }
     }
   }
@@ -295,7 +308,7 @@ const otherRoutesByStopId = computed(() => {
   <section class="route-panel" :style="{ '--route-color': routeColor }">
     <div class="panel-top">
       <button type="button" class="back-btn" @click="goBackFromCorridor()">
-        <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M15.5 10H4.5M9.5 5l-5 5 5 5" />
         </svg>
         <span>Kembali</span>
@@ -425,25 +438,29 @@ const otherRoutesByStopId = computed(() => {
   color: var(--text-primary);
 }
 .panel-top {
-  padding: 12px 14px 0;
+  padding: 10px 14px 0;
   flex-shrink: 0;
 }
 .back-btn {
   appearance: none;
   border: none;
   background: transparent;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font: inherit;
-  font-size: 0.84rem;
-  font-weight: 500;
-  padding: 0 0 10px;
+  font-size: 0.94rem;
+  font-weight: 600;
+  padding: 6px 10px 6px 2px;
+  margin: -4px 0 6px -2px;
+  border-radius: 8px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  transition: color 140ms ease;
+  transition: background-color 140ms ease, color 140ms ease;
 }
-.back-btn:hover {
+.back-btn:hover,
+.back-btn:active {
+  background: var(--menu-hover);
   color: var(--text-strong);
 }
 .dir-header {

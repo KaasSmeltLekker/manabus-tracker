@@ -13,10 +13,14 @@ import { theme, type ThemeMode } from "../theme";
 import {
   contrastText,
   corridorBadgeForKey,
+  corridorCode,
+  corridorKey,
+  findCorridorByCode,
   formatIdleAge,
   formatStopLabel,
   lookupCorridorValue,
   resolveCorridorAlias,
+  sameCorridorCode,
   stopServingCorridors,
   trackingCorridorKey,
   useBusStore,
@@ -214,7 +218,23 @@ function buildStopPopup(stop: BusStop, colorMap: Record<string, string>): HTMLEl
   title.textContent = stop.sh_name;
   wrap.appendChild(title);
 
-  const badges = stopServingCorridors(stop, stops.value, colorMap, store.pref);
+  const allBadges = stopServingCorridors(stop, stops.value, colorMap, store.pref);
+  const activeKey = props.mode === "single" ? selectedCorridor.value?.trim().toUpperCase() ?? "" : "";
+  const activeCorridor = activeKey ? findCorridorByCode(corridors.value, activeKey) : undefined;
+  const activeTargets = [
+    activeKey,
+    activeCorridor ? corridorKey(activeCorridor) : "",
+    activeCorridor ? corridorCode(activeCorridor) : "",
+  ].filter(Boolean);
+  const badges =
+    activeTargets.length > 0
+      ? allBadges.filter((badge) => {
+          if (badge.city) return true;
+          const resolved = resolveCorridorAlias(corridors.value, badge.code);
+          const probes = [badge.code, resolved].filter(Boolean);
+          return !probes.some((p) => activeTargets.some((t) => sameCorridorCode(p, t)));
+        })
+      : allBadges;
   if (badges.length > 0) {
     const row = document.createElement("div");
     row.className = "stop-popup-badges";
