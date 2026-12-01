@@ -1,4 +1,5 @@
 mod admin;
+mod bali;
 mod crypto;
 mod public_api;
 mod socket_bridge;
@@ -100,6 +101,7 @@ pub(crate) struct AppState {
     pub(crate) upstream_health: socket_bridge::UpstreamHealth,
     pub(crate) temanbus: Option<Arc<temanbus::TemanBusClient>>,
     pub(crate) temanbus_health: Option<socket_bridge::UpstreamHealth>,
+    pub(crate) bali: Option<Arc<bali::BaliClient>>,
     io: SocketIo,
     token_cache: RwLock<Option<(String, Instant)>>,
     token_refresh_lock: Mutex<()>,
@@ -283,6 +285,11 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
+    let bali = bali::BaliClient::from_env(http.clone());
+    if let Some(b) = bali.as_ref() {
+        b.clone().spawn_poller(io.clone(), live.clone());
+    }
+
     let state = Arc::new(AppState {
         http,
         gps_api_base: std::env::var("GPS_API_BASE")?,
@@ -297,6 +304,7 @@ async fn main() -> anyhow::Result<()> {
         upstream_health,
         temanbus,
         temanbus_health,
+        bali,
         io,
         token_cache: RwLock::new(None),
         token_refresh_lock: Mutex::new(()),
@@ -864,6 +872,17 @@ async fn fetch_route_corridor_upstream(
     origin: &str,
     toward: &str,
 ) -> anyhow::Result<Value> {
+    if pref == "15" {
+        if let Some(client) = state.bali.as_ref() {
+            let upstream_pref = match fetch_raw_cached(state, "getCorridor", "15").await {
+                Ok(raw_corridors) => bali::bali_upstream_pref_for_kor(&raw_corridors, kor),
+                Err(_) => "15".to_string(),
+            };
+            return client
+                .fetch_route_corridor(kor, origin, toward, &upstream_pref)
+                .await;
+        }
+    }
     if let Some(bts_id) = temanbus::bts_id_for_pref(pref) {
         let (routes, stops) = tokio::try_join!(
             fetch_temanbus_raw_routes(state, bts_id, pref),
@@ -944,6 +963,16 @@ pub(crate) async fn fetch_route_corridor_raw(
 }
 
 pub(crate) async fn fetch_with_pref(state: &AppState, endpoint: &str, pref: &str) -> anyhow::Result<Value> {
+    if pref == "15" {
+        if let Some(client) = state.bali.as_ref() {
+            if endpoint == "getCorridor" {
+                return client.fetch_corridors().await;
+            }
+            if endpoint == "getRoutes" {
+                return client.fetch_stops().await;
+            }
+        }
+    }
     let token = get_gps_token(state).await?;
     let body = state
         .gps_key
