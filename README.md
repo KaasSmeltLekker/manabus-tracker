@@ -1,6 +1,6 @@
 # ManaBus? (`manabus-tracker`)
 
-Tracker bus kota realtime untuk **Surabaya dan Yogyakarta** menggunakan API MitraDarat "BRT Nusantara" dan "Teman Bus" (Untuk dukungan di kota lain akan ditambah kedepannya).
+Tracker bus kota realtime menggunakan API milik MitraDarat dan lain-lain. (Untuk dukungan di kota lain akan ditambah kedepannya).
 
 ```
 manabus-tracker/
