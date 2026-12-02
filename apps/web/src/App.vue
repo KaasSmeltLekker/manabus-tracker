@@ -56,6 +56,101 @@ const activeCityPopup = computed(() => {
   return p;
 });
 
+type PopupTextSegment = { text: string; href?: string };
+
+const POPUP_LINK_RE =
+  /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>"']+|www\.[^\s<>"']+)/gi;
+
+function toSafeHttpHref(raw: string): string | null {
+  const candidate = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.href;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function splitTrailingUrlPunctuation(raw: string): { clean: string; trailing: string } {
+  let clean = raw;
+  let trailing = "";
+  while (clean.length > 0) {
+    const last = clean[clean.length - 1];
+    if (/[.,;:!?'"`>»]/.test(last)) {
+      trailing = last + trailing;
+      clean = clean.slice(0, -1);
+      continue;
+    }
+    if (last === ")" || last === "]" || last === "}") {
+      const open = last === ")" ? "(" : last === "]" ? "[" : "{";
+      const opens = clean.split(open).length - 1;
+      const closes = clean.split(last).length - 1;
+      if (closes > opens) {
+        trailing = last + trailing;
+        clean = clean.slice(0, -1);
+        continue;
+      }
+    }
+    break;
+  }
+  return { clean, trailing };
+}
+
+function parsePopupTextSegments(text: string): PopupTextSegment[] {
+  if (!text) return [];
+  const out: PopupTextSegment[] = [];
+  let lastIndex = 0;
+  POPUP_LINK_RE.lastIndex = 0;
+  for (const match of text.matchAll(POPUP_LINK_RE)) {
+    const idx = match.index ?? 0;
+    const mdLabel = match[1];
+    const mdUrl = match[2];
+    const bareRaw = match[3];
+
+    if (bareRaw && /^www\./i.test(bareRaw) && idx > 0) {
+      const prevChar = text[idx - 1];
+      if (!/[\s([{"'<>]/.test(prevChar)) {
+        continue;
+      }
+    }
+
+    if (idx > lastIndex) {
+      out.push({ text: text.slice(lastIndex, idx) });
+    }
+
+    if (mdLabel && mdUrl) {
+      const href = toSafeHttpHref(mdUrl);
+      if (href) {
+        out.push({ text: mdLabel, href });
+      } else {
+        out.push({ text: match[0] });
+      }
+      lastIndex = idx + match[0].length;
+    } else if (bareRaw) {
+      const { clean, trailing } = splitTrailingUrlPunctuation(bareRaw);
+      const href = clean ? toSafeHttpHref(clean) : null;
+      if (href) {
+        out.push({ text: clean, href });
+        if (trailing) out.push({ text: trailing });
+      } else {
+        out.push({ text: match[0] });
+      }
+      lastIndex = idx + match[0].length;
+    }
+  }
+  if (lastIndex < text.length) {
+    out.push({ text: text.slice(lastIndex) });
+  }
+  return out;
+}
+
+const popupTextSegments = computed(() =>
+  parsePopupTextSegments(activeCityPopup.value?.text ?? ""),
+);
+
 function dismissCityPopup() {
   if (!pref.value) return;
   dismissedPopupSig.value = {
@@ -635,7 +730,16 @@ watch(
             class="city-popup-img"
           />
           <p v-if="activeCityPopup.text" class="city-popup-text">
-            {{ activeCityPopup.text }}
+            <template v-for="(seg, idx) in popupTextSegments" :key="idx">
+              <a
+                v-if="seg.href"
+                :href="seg.href"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="city-popup-link"
+              >{{ seg.text }}</a>
+              <template v-else>{{ seg.text }}</template>
+            </template>
           </p>
         </div>
         <div class="city-popup-foot">
@@ -1320,6 +1424,15 @@ button {
   color: var(--text-primary);
   white-space: pre-line;
   word-break: break-word;
+}
+.city-popup-link {
+  color: var(--text-link);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  font-weight: 500;
+}
+.city-popup-link:hover {
+  opacity: 0.85;
 }
 .city-popup-foot {
   padding: 12px 16px;

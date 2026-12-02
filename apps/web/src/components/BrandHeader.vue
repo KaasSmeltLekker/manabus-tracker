@@ -99,7 +99,7 @@ onBeforeUnmount(() => {
     <a
       v-if="currentRoute.name === 'home'"
       class="menu-btn"
-      href="https://github.com/KaasSmeltLekker"
+      href="https://github.com/KaasSmeltLekker/manabus-tracker"
       target="_blank"
       rel="noopener noreferrer"
       aria-label="GitHub KaasSmeltLekker"
@@ -129,7 +129,7 @@ onBeforeUnmount(() => {
         </button>
         <a
           class="menu-item menu-item-row"
-          href="https://github.com/KaasSmeltLekker"
+          href="https://github.com/KaasSmeltLekker/manabus-tracker"
           target="_blank"
           rel="noopener noreferrer"
           @click="menuOpen = false"
