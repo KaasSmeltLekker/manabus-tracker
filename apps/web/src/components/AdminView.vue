@@ -743,6 +743,20 @@ function matchesSearchQuery(query: string, fields: (string | undefined)[]): bool
   return tokens.every((t) => haystack.includes(t));
 }
 
+function stopSearchRank(query: string, stop: StopEntry): number {
+  const normQ = normalizeSearchText(query);
+  if (!normQ) return 0;
+  const normName = normalizeSearchText(stop.name);
+  const rawQ = query.trim().toLowerCase();
+  if (normName === normQ || stop.id.trim().toLowerCase() === rawQ) return 0;
+  if (normName.startsWith(normQ)) return 1;
+  if (matchesSearchQuery(query, [stop.name])) return 2;
+  if (matchesSearchQuery(query, [stop.name, stop.id, ...stop.codes])) return 3;
+  const tokens = normQ.split(" ");
+  if (tokens.some((t) => normName.includes(t))) return 4;
+  return 5;
+}
+
 const filteredRoutes = computed(() => {
   if (!normalizeSearchText(routeSearch.value)) return routeEntries.value;
   return routeEntries.value.filter((r) =>
@@ -890,7 +904,7 @@ const filteredStops = computed(() => {
       ? normCode(selectedEntry.code)
       : "";
   const hasQuery = Boolean(normalizeSearchText(stopSearch.value));
-  return stopEntries.value.filter((s) => {
+  const matched = stopEntries.value.filter((s) => {
     if (
       targetRoute &&
       !s.codes.some((c) => normCode(c) === targetRoute || (altCode && normCode(c) === altCode))
@@ -900,6 +914,10 @@ const filteredStops = computed(() => {
     if (!hasQuery) return true;
     return matchesSearchQuery(stopSearch.value, [s.name, s.id, s.toward, ...s.codes]);
   });
+  if (!hasQuery) return matched;
+  return [...matched].sort(
+    (a, b) => stopSearchRank(stopSearch.value, a) - stopSearchRank(stopSearch.value, b),
+  );
 });
 
 interface ActiveLegContext {
@@ -1071,21 +1089,22 @@ const effectiveTerminusSet = computed(() => {
 const attachableStops = computed(() => {
   const ctx = activeLegContext.value;
   if (!ctx || !normalizeSearchText(attachStopQuery.value)) return [];
-  const onRoute: { stop: StopEntry; alreadyOnRoute: boolean }[] = [];
-  const others: { stop: StopEntry; alreadyOnRoute: boolean }[] = [];
+  const matches: { stop: StopEntry; alreadyOnRoute: boolean; rank: number }[] = [];
   for (const s of stopEntries.value) {
     if (s.isHidden) continue;
     if (!matchesSearchQuery(attachStopQuery.value, [s.name, s.id, s.toward, ...s.codes])) {
       continue;
     }
-    const alreadyOnRoute = stopServesActiveLeg(s);
-    if (alreadyOnRoute) {
-      onRoute.push({ stop: s, alreadyOnRoute });
-    } else {
-      others.push({ stop: s, alreadyOnRoute });
-    }
+    matches.push({
+      stop: s,
+      alreadyOnRoute: stopServesActiveLeg(s),
+      rank: stopSearchRank(attachStopQuery.value, s),
+    });
   }
-  return [...onRoute, ...others].slice(0, 20);
+  matches.sort(
+    (a, b) => a.rank - b.rank || Number(b.alreadyOnRoute) - Number(a.alreadyOnRoute),
+  );
+  return matches.slice(0, 40).map(({ stop, alreadyOnRoute }) => ({ stop, alreadyOnRoute }));
 });
 
 const visibleStops = computed(() => filteredStops.value.slice(0, stopLimit.value));
