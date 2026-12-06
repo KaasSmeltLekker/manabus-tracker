@@ -1374,19 +1374,21 @@ button {
 }
 .city-popup-body {
   padding: 16px;
+  min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 12px;
 }
 .city-popup-img {
-  width: 100%;
-  max-height: 280px;
-  object-fit: contain;
-  border-radius: 8px;
-  background: var(--bg-app);
-  border: 1px solid var(--border-subtle);
+  width: auto;
+  max-width: 100%;
+  max-height: 50vh;
+  height: auto;
+  margin: 0 auto;
+  border-radius: 10px;
   display: block;
+  flex-shrink: 0;
 }
 .city-popup-text {
   margin: 0;

@@ -4,6 +4,7 @@ import { assetUrl } from "../config";
 import { prefetchMapStyle } from "../mapStyle";
 import { CITY_PREF, currentRoute, goAdmin, goCity, goHome, goRegion, type CityId } from "../router";
 import { useBusStore } from "../stores/buses";
+import { clearShortcuts, shortcutCities } from "../stores/shortcuts";
 import {
   getRegionById,
   OPERATORS,
@@ -36,7 +37,7 @@ const operatorsByRegion = computed(() => {
 
 function regionSubtitle(id: RegionId): string {
   const list = operatorsByRegion.value[id];
-  return `${list.length} kota · ${list.map((op) => op.label).join(", ")}`;
+  return `${list.length} kota`;
 }
 
 const regionOperators = computed<Operator[]>(() =>
@@ -63,6 +64,12 @@ const showSearch = computed(
 
 const showRegionsGrid = computed(
   () => !activeRegion.value && !cityQuery.value.trim(),
+);
+
+const shortcutOps = computed<Operator[]>(() =>
+  shortcutCities.value
+    .map((c) => OPERATORS.find((op) => op.city === c))
+    .filter((op): op is Operator => op !== undefined),
 );
 
 watch(
@@ -142,6 +149,54 @@ function warmCity(city: CityId) {
           aria-label="Cari kota, kode, atau operator"
         />
       </div>
+
+      <section v-if="showRegionsGrid && shortcutOps.length > 0" class="shortcut-card">
+        <div class="shortcut-head">
+          <span class="shortcut-title">Shortcut</span>
+          <button
+            type="button"
+            class="shortcut-clear"
+            aria-label="Hapus shortcut"
+            @click="clearShortcuts()"
+          >
+            ×
+          </button>
+        </div>
+        <div class="shortcut-row">
+          <button
+            v-for="op in shortcutOps"
+            :key="op.pref"
+            type="button"
+            class="shortcut-pill"
+            @mouseenter="warmCity(op.city)"
+            @focus="warmCity(op.city)"
+            @touchstart.passive="warmCity(op.city)"
+            @click="goCity(op.city)"
+          >
+            <span class="shortcut-code" :style="{ background: op.accent, color: op.accentFg }">{{
+              op.shortCode
+            }}</span>
+            <span class="shortcut-text">
+              <span class="shortcut-name">{{ op.label }}</span>
+              <span class="shortcut-op">{{ op.name }}</span>
+            </span>
+            <svg
+              class="shortcut-chevron"
+              viewBox="0 0 20 20"
+              width="16"
+              height="16"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M7.5 5l5 5-5 5" />
+            </svg>
+          </button>
+        </div>
+      </section>
 
       <div v-if="showRegionsGrid" class="city-grid">
         <button
@@ -241,6 +296,7 @@ function warmCity(city: CityId) {
 .home-content {
   width: 100%;
   max-width: 720px;
+  min-width: 0;
   margin: auto 0;
   display: flex;
   flex-direction: column;
@@ -343,7 +399,9 @@ function warmCity(city: CityId) {
   appearance: none;
   box-sizing: border-box;
   width: 100%;
+  min-width: 0;
   min-height: 88px;
+  overflow: hidden;
   background: var(--btn-bg, var(--bg-surface));
   border: 1px solid transparent;
   border-radius: 14px;
@@ -427,10 +485,107 @@ function warmCity(city: CityId) {
   color: var(--text-muted);
   text-align: center;
 }
+.shortcut-card {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 16px;
+  padding: 14px 16px;
+}
+.shortcut-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.shortcut-title {
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--text-strong);
+}
+.shortcut-clear {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 1.15rem;
+  line-height: 1;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.shortcut-clear:hover {
+  background: var(--menu-hover);
+  color: var(--text-strong);
+}
+.shortcut-row {
+  margin-top: 10px;
+  display: flex;
+  gap: 10px;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+.shortcut-row::-webkit-scrollbar {
+  display: none;
+}
+.shortcut-pill {
+  appearance: none;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-app);
+  color: var(--text-strong);
+  font: inherit;
+  text-align: left;
+  white-space: nowrap;
+  box-shadow: none;
+  cursor: pointer;
+  transition: border-color 140ms ease;
+}
+.shortcut-pill:hover {
+  border-color: var(--border-hover);
+}
+.shortcut-code {
+  font-size: 0.74rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  line-height: 1;
+  padding: 5px 7px;
+  border-radius: 7px;
+}
+.shortcut-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.shortcut-name {
+  font-size: 0.95rem;
+  font-weight: 700;
+  line-height: 1.2;
+  color: var(--text-strong);
+}
+.shortcut-op {
+  font-size: 0.78rem;
+  line-height: 1.2;
+  color: var(--text-muted);
+}
+.shortcut-chevron {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
 
 @media (max-width: 560px) {
   .city-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 </style>
