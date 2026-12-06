@@ -4,6 +4,7 @@ import { storeToRefs } from "pinia";
 import { apiUrl } from "./config";
 import { prefetchMapStyle } from "./mapStyle";
 import { CITY_PREF, currentRoute, goCorridor } from "./router";
+import { getOperatorByCity, getRegionById } from "./stores/transitHelpers";
 import {
   contrastText,
   corridorBadgeLabel,
@@ -47,7 +48,7 @@ const popupSig = computed(() => {
 
 const activeCityPopup = computed(() => {
   const r = currentRoute.value;
-  if (r.name === "home" || r.name === "admin") return null;
+  if (r.name === "home" || r.name === "region" || r.name === "admin") return null;
   if (siteConfigPref.value !== pref.value) return null;
   const p = cityPopup.value;
   if (!p || !p.enabled) return null;
@@ -240,6 +241,7 @@ const mobileBottomInset = computed(() => {
   if (
     isDesktop.value ||
     currentRoute.value.name === "home" ||
+    currentRoute.value.name === "region" ||
     currentRoute.value.name === "admin" ||
     currentRoute.value.name === "city" ||
     sheetCollapsed.value
@@ -414,7 +416,7 @@ onMounted(() => {
   window.addEventListener("resize", onResize);
   window.addEventListener("keydown", onPopupKeyDown);
   store.connectLive();
-  if (currentRoute.value.name === "home") {
+  if (currentRoute.value.name === "home" || currentRoute.value.name === "region") {
     void fetch(apiUrl("/api/health"), { cache: "no-store" }).catch(() => {});
   }
   if (typeof window !== "undefined" && !shouldAvoidBackgroundPrefetch()) {
@@ -495,14 +497,30 @@ watch([currentRoute, corridors, isDesktop], ([route, list, desktop]) => {
 watch(
   currentRoute,
   (route, prevRoute) => {
-    if (route.name === "home" || route.name === "admin") {
+    const rootStyle = typeof document !== "undefined" ? document.documentElement.style : null;
+    if (route.name === "home" || route.name === "region" || route.name === "admin") {
       delete document.documentElement.dataset.city;
-      if (route.name === "home") {
+      if (rootStyle) {
+        rootStyle.removeProperty("--city-accent");
+        rootStyle.removeProperty("--city-accent-hover");
+        rootStyle.removeProperty("--city-accent-fg");
+        rootStyle.removeProperty("--active-ring-border");
+        rootStyle.removeProperty("--active-ring-bg");
+      }
+      if (route.name === "home" || route.name === "region") {
         dismissedPopupSig.value = {};
       }
     } else {
+      const op = getOperatorByCity(route.city);
       document.documentElement.dataset.city = route.city;
-      if (prevRoute?.name === "home") {
+      if (rootStyle) {
+        rootStyle.setProperty("--city-accent", op.accent);
+        rootStyle.setProperty("--city-accent-hover", op.accentHover);
+        rootStyle.setProperty("--city-accent-fg", op.accentFg);
+        rootStyle.setProperty("--active-ring-border", op.accent);
+        rootStyle.setProperty("--active-ring-bg", op.ringBg);
+      }
+      if (prevRoute?.name === "home" || prevRoute?.name === "region") {
         void store.fetchSiteConfig(CITY_PREF[route.city]);
       }
     }
@@ -514,21 +532,9 @@ watch(
             ? "#7f1d1d"
             : route.name === "home"
               ? "#715d80"
-              : route.city === "yogyakarta"
-                ? "#eab308"
-                : route.city === "bandung"
-                  ? "#1d4ed8"
-                  : route.city === "jatim"
-                    ? "#15803d"
-                    : route.city === "bali"
-                      ? "#c2410c"
-                      : route.city === "semarang"
-                        ? "#b91c1c"
-                        : route.city === "solo"
-                          ? "#0f766e"
-                          : route.city === "banyumas"
-                            ? "#0284c7"
-                            : "#715d80";
+              : route.name === "region"
+                ? getRegionById(route.region).accent
+                : getOperatorByCity(route.city).accent;
         themeMeta.setAttribute("content", nextThemeColor);
       }
     }
@@ -543,12 +549,14 @@ watch(
 watch(
   [currentRoute, corridors, stops],
   ([route, list]) => {
-    if (route.name === "home" || route.name === "admin") {
+    if (route.name === "home" || route.name === "region" || route.name === "admin") {
       store.setSelectedCorridor(null);
       document.title =
         route.name === "admin"
           ? "Admin Panel · ManaBus?"
-          : "ManaBus? · Pelacak transum berbasis web";
+          : route.name === "region"
+            ? `${getRegionById(route.region).label} · ManaBus?`
+            : "ManaBus? · Pelacak transum berbasis web";
       return;
     }
 
@@ -577,7 +585,7 @@ watch(
 </script>
 
 <template>
-  <div v-if="currentRoute.name === 'home'" class="shell home-shell">
+  <div v-if="currentRoute.name === 'home' || currentRoute.name === 'region'" class="shell home-shell">
     <HomeView />
   </div>
 
@@ -961,54 +969,9 @@ watch(
 }
 :root[data-city="yogyakarta"] {
   --font-ui: "Fira Sans", system-ui, -apple-system, sans-serif;
-  --city-accent: #eab308;
-  --city-accent-hover: #facc15;
-  --city-accent-fg: #0f172a;
-  --active-ring-border: #eab308;
-  --active-ring-bg: rgba(234, 179, 8, 0.22);
-}
-:root[data-city="bandung"] {
-  --city-accent: #1d4ed8;
-  --city-accent-hover: #2563eb;
-  --city-accent-fg: #ffffff;
-  --active-ring-border: #1d4ed8;
-  --active-ring-bg: rgba(29, 78, 216, 0.22);
-}
-:root[data-city="jatim"] {
-  --city-accent: #15803d;
-  --city-accent-hover: #16a34a;
-  --city-accent-fg: #ffffff;
-  --active-ring-border: #15803d;
-  --active-ring-bg: rgba(21, 128, 61, 0.22);
-}
-:root[data-city="bali"] {
-  --city-accent: #c2410c;
-  --city-accent-hover: #ea580c;
-  --city-accent-fg: #ffffff;
-  --active-ring-border: #c2410c;
-  --active-ring-bg: rgba(194, 65, 12, 0.22);
 }
 :root[data-city="semarang"] {
   --font-ui: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
-  --city-accent: #b91c1c;
-  --city-accent-hover: #dc2626;
-  --city-accent-fg: #ffffff;
-  --active-ring-border: #b91c1c;
-  --active-ring-bg: rgba(185, 28, 28, 0.22);
-}
-:root[data-city="solo"] {
-  --city-accent: #0f766e;
-  --city-accent-hover: #0d9488;
-  --city-accent-fg: #ffffff;
-  --active-ring-border: #0f766e;
-  --active-ring-bg: rgba(15, 118, 110, 0.22);
-}
-:root[data-city="banyumas"] {
-  --city-accent: #0284c7;
-  --city-accent-hover: #0ea5e9;
-  --city-accent-fg: #ffffff;
-  --active-ring-border: #0284c7;
-  --active-ring-bg: rgba(2, 132, 199, 0.22);
 }
 html,
 body,
@@ -1325,12 +1288,20 @@ button {
 }
 
 @media (max-width: 768px) {
+  .shell.mobile .leaflet-bottom.leaflet-right {
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+  }
   .leaflet-control-attribution {
     font-size: 8.5px !important;
-    padding: 1px 5px !important;
+    padding: 1px 7px !important;
+    border-radius: 6px 6px 0 0;
+    white-space: nowrap;
   }
   .shell.mobile .leaflet-control-attribution {
-    margin-bottom: var(--sheet-visible-height, 55dvh) !important;
+    float: none !important;
+    margin: 0 0 var(--sheet-visible-height, 55dvh) 0 !important;
     transition: margin-bottom 240ms cubic-bezier(0.22, 1, 0.36, 1);
   }
   .shell.mobile.sheet-dragging .leaflet-control-attribution {

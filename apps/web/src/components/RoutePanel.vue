@@ -271,11 +271,13 @@ function otherRoutesFor(
   }
 
   for (const extra of extraStopRoutes(stop, store.pref)) {
+    if (isCurrentCorridor(extra.code)) continue;
     if (!map.has(extra.code)) {
+      const isLocal = Boolean(findCorridorByCode(corridors.value, extra.code));
       map.set(extra.code, {
-        color: extra.color,
-        linkable: Boolean(extra.city),
-        city: extra.city,
+        color: lookupCorridorValue(corridorColors.value, extra.code) ?? extra.color,
+        linkable: isLocal || Boolean(extra.city),
+        city: isLocal ? undefined : extra.city,
       });
     }
   }

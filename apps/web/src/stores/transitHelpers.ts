@@ -55,6 +55,7 @@ export interface Corridor {
   jam_operasional?: string | null;
   color: string;
   pref: string;
+  source_pref?: string;
   custom?: boolean;
   points_a?: string | null;
   points_b?: string | null;
@@ -96,13 +97,64 @@ export interface RawStop {
   bold?: boolean;
 }
 
-interface Operator {
+export type RegionId = "jawa-bali" | "sumatera" | "kalimantan" | "sulawesi";
+
+export interface RegionInfo {
+  id: RegionId;
+  label: string;
+  accent: string;
+  accentHover: string;
+  accentFg: string;
+}
+
+export const REGIONS: RegionInfo[] = [
+  {
+    id: "jawa-bali",
+    label: "Jawa-Bali",
+    accent: "#715d80",
+    accentHover: "#826d93",
+    accentFg: "#ffffff",
+  },
+  {
+    id: "sumatera",
+    label: "Sumatera & Kep. Riau",
+    accent: "#047857",
+    accentHover: "#059669",
+    accentFg: "#ffffff",
+  },
+  {
+    id: "kalimantan",
+    label: "Kalimantan",
+    accent: "#0d9488",
+    accentHover: "#14b8a6",
+    accentFg: "#ffffff",
+  },
+  {
+    id: "sulawesi",
+    label: "Sulawesi",
+    accent: "#6d28d9",
+    accentHover: "#7c3aed",
+    accentFg: "#ffffff",
+  },
+];
+
+export function getRegionById(id: RegionId): RegionInfo {
+  return REGIONS.find((r) => r.id === id) ?? REGIONS[0];
+}
+
+export interface Operator {
   pref: string;
   city: TargetCityId;
   shortCode: string;
   label: string;
   name: string;
   center: [number, number];
+  source: "brt" | "temanbus";
+  region: RegionId;
+  accent: string;
+  accentHover: string;
+  accentFg: string;
+  ringBg: string;
 }
 
 export type TargetCityId =
@@ -113,7 +165,20 @@ export type TargetCityId =
   | "bali"
   | "semarang"
   | "solo"
-  | "banyumas";
+  | "banyumas"
+  | "jateng"
+  | "tangerang"
+  | "medan"
+  | "palembang"
+  | "batam"
+  | "pekanbaru"
+  | "aceh"
+  | "banjarbakula"
+  | "balikpapan"
+  | "palu"
+  | "donggala"
+  | "manado"
+  | "bogor";
 
 export interface ExtraStopRoute {
   code: string;
@@ -152,6 +217,12 @@ export const OPERATORS: Operator[] = [
     label: "Kota Surabaya",
     name: "Suroboyo Bus",
     center: [-7.2575, 112.7521],
+    source: "brt",
+    region: "jawa-bali",
+    accent: "#715d80",
+    accentHover: "#826d93",
+    accentFg: "#ffffff",
+    ringBg: "rgba(113, 93, 128, 0.22)",
   },
   {
     pref: "1",
@@ -160,6 +231,12 @@ export const OPERATORS: Operator[] = [
     label: "Yogyakarta",
     name: "Trans Jogja Istimewa",
     center: [-7.785927, 110.391675],
+    source: "brt",
+    region: "jawa-bali",
+    accent: "#eab308",
+    accentHover: "#facc15",
+    accentFg: "#0f172a",
+    ringBg: "rgba(234, 179, 8, 0.22)",
   },
   {
     pref: "63",
@@ -168,6 +245,12 @@ export const OPERATORS: Operator[] = [
     label: "Bandung",
     name: "Metro Jabar Trans",
     center: [-6.9175, 107.6191],
+    source: "temanbus",
+    region: "jawa-bali",
+    accent: "#1d4ed8",
+    accentHover: "#2563eb",
+    accentFg: "#ffffff",
+    ringBg: "rgba(29, 78, 216, 0.22)",
   },
   {
     pref: "5",
@@ -176,14 +259,26 @@ export const OPERATORS: Operator[] = [
     label: "Jawa Timur",
     name: "Trans Jatim",
     center: [-7.2575, 112.7521],
+    source: "brt",
+    region: "jawa-bali",
+    accent: "#15803d",
+    accentHover: "#16a34a",
+    accentFg: "#ffffff",
+    ringBg: "rgba(21, 128, 61, 0.22)",
   },
   {
     pref: "15",
     city: "bali",
     shortCode: "DK",
     label: "Bali",
-    name: "Trans Metro Dewata",
+    name: "Trans Metro Dewata, Sarbagita & Intaran",
     center: [-8.657325, 115.220325],
+    source: "brt",
+    region: "jawa-bali",
+    accent: "#c2410c",
+    accentHover: "#ea580c",
+    accentFg: "#ffffff",
+    ringBg: "rgba(194, 65, 12, 0.22)",
   },
   {
     pref: "0",
@@ -192,6 +287,12 @@ export const OPERATORS: Operator[] = [
     label: "Semarang",
     name: "Trans Semarang",
     center: [-7.0051, 110.4381],
+    source: "brt",
+    region: "jawa-bali",
+    accent: "#b91c1c",
+    accentHover: "#dc2626",
+    accentFg: "#ffffff",
+    ringBg: "rgba(185, 28, 28, 0.22)",
   },
   {
     pref: "60",
@@ -200,6 +301,12 @@ export const OPERATORS: Operator[] = [
     label: "Solo",
     name: "Batik Solo Trans",
     center: [-7.562046, 110.812096],
+    source: "temanbus",
+    region: "jawa-bali",
+    accent: "#0f766e",
+    accentHover: "#0d9488",
+    accentFg: "#ffffff",
+    ringBg: "rgba(15, 118, 110, 0.22)",
   },
   {
     pref: "59",
@@ -208,8 +315,200 @@ export const OPERATORS: Operator[] = [
     label: "Banyumas",
     name: "Trans Banyumas",
     center: [-7.428331, 109.236722],
+    source: "temanbus",
+    region: "jawa-bali",
+    accent: "#0284c7",
+    accentHover: "#0ea5e9",
+    accentFg: "#ffffff",
+    ringBg: "rgba(2, 132, 199, 0.22)",
+  },
+  {
+    pref: "3",
+    city: "jateng",
+    shortCode: "JTG",
+    label: "Jawa Tengah",
+    name: "Trans Jateng",
+    center: [-7.370373, 110.07534],
+    source: "brt",
+    region: "jawa-bali",
+    accent: "#991b1b",
+    accentHover: "#b91c1c",
+    accentFg: "#ffffff",
+    ringBg: "rgba(153, 27, 27, 0.22)",
+  },
+  {
+    pref: "6",
+    city: "tangerang",
+    shortCode: "TGR",
+    label: "Tangerang",
+    name: "Trans Tangerang Tayo",
+    center: [-6.180141, 106.633685],
+    source: "brt",
+    region: "jawa-bali",
+    accent: "#0369a1",
+    accentHover: "#0284c7",
+    accentFg: "#ffffff",
+    ringBg: "rgba(3, 105, 161, 0.22)",
+  },
+  {
+    pref: "68",
+    city: "bogor",
+    shortCode: "BOO/F",
+    label: "Bogor",
+    name: "BisKita Trans Pakuan",
+    center: [-6.597147, 106.806039],
+    source: "temanbus",
+    region: "jawa-bali",
+    accent: "#0267c1",
+    accentHover: "#037be6",
+    accentFg: "#ffffff",
+    ringBg: "rgba(2, 103, 193, 0.22)",
+  },
+  {
+    pref: "3502",
+    city: "medan",
+    shortCode: "MDN",
+    label: "Medan",
+    name: "Trans Medan WB",
+    center: [3.642671, 98.682589],
+    source: "brt",
+    region: "sumatera",
+    accent: "#047857",
+    accentHover: "#059669",
+    accentFg: "#ffffff",
+    ringBg: "rgba(4, 120, 87, 0.22)",
+  },
+  {
+    pref: "13",
+    city: "palembang",
+    shortCode: "BG",
+    label: "Palembang",
+    name: "Trans Musi & Feeder LRT",
+    center: [-2.964593, 104.742944],
+    source: "brt",
+    region: "sumatera",
+    accent: "#be123c",
+    accentHover: "#e11d48",
+    accentFg: "#ffffff",
+    ringBg: "rgba(190, 18, 60, 0.22)",
+  },
+  {
+    pref: "4",
+    city: "batam",
+    shortCode: "BP",
+    label: "Batam",
+    name: "Trans Batam",
+    center: [1.088486, 104.031265],
+    source: "brt",
+    region: "sumatera",
+    accent: "#1e40af",
+    accentHover: "#1d4ed8",
+    accentFg: "#ffffff",
+    ringBg: "rgba(30, 64, 175, 0.22)",
+  },
+  {
+    pref: "70",
+    city: "pekanbaru",
+    shortCode: "BM",
+    label: "Pekanbaru",
+    name: "Trans Metro Pekanbaru",
+    center: [0.500945, 101.448804],
+    source: "brt",
+    region: "sumatera",
+    accent: "#065f46",
+    accentHover: "#047857",
+    accentFg: "#ffffff",
+    ringBg: "rgba(6, 95, 70, 0.22)",
+  },
+  {
+    pref: "9",
+    city: "aceh",
+    shortCode: "BL",
+    label: "Aceh",
+    name: "Trans Koetaradja",
+    center: [5.528812, 95.326565],
+    source: "brt",
+    region: "sumatera",
+    accent: "#166534",
+    accentHover: "#15803d",
+    accentFg: "#ffffff",
+    ringBg: "rgba(22, 101, 52, 0.22)",
+  },
+  {
+    pref: "61",
+    city: "banjarbakula",
+    shortCode: "DA",
+    label: "Banjarbakula",
+    name: "Trans Banjarbakula, Banjarmasin & Banjarbaru",
+    center: [-3.426123, 114.71136],
+    source: "temanbus",
+    region: "kalimantan",
+    accent: "#0d9488",
+    accentHover: "#14b8a6",
+    accentFg: "#ffffff",
+    ringBg: "rgba(13, 148, 136, 0.22)",
+  },
+  {
+    pref: "71",
+    city: "balikpapan",
+    shortCode: "BPN",
+    label: "Balikpapan",
+    name: "Balikpapan City Trans",
+    center: [-1.253674, 116.85239],
+    source: "temanbus",
+    region: "kalimantan",
+    accent: "#4338ca",
+    accentHover: "#4f46e5",
+    accentFg: "#ffffff",
+    ringBg: "rgba(67, 56, 202, 0.22)",
+  },
+  {
+    pref: "12",
+    city: "palu",
+    shortCode: "DN/A",
+    label: "Palu",
+    name: "Trans Palu",
+    center: [-0.814841, 119.875584],
+    source: "brt",
+    region: "sulawesi",
+    accent: "#6d28d9",
+    accentHover: "#7c3aed",
+    accentFg: "#ffffff",
+    ringBg: "rgba(109, 40, 217, 0.22)",
+  },
+  {
+    pref: "11",
+    city: "donggala",
+    shortCode: "DN/B",
+    label: "Donggala",
+    name: "Trans Donggala",
+    center: [-0.767792, 119.76567],
+    source: "brt",
+    region: "sulawesi",
+    accent: "#7e22ce",
+    accentHover: "#9333ea",
+    accentFg: "#ffffff",
+    ringBg: "rgba(126, 34, 206, 0.22)",
+  },
+  {
+    pref: "100",
+    city: "manado",
+    shortCode: "DB",
+    label: "Manado",
+    name: "Trans Manado",
+    center: [1.488675, 124.860216],
+    source: "temanbus",
+    region: "sulawesi",
+    accent: "#b45309",
+    accentHover: "#d97706",
+    accentFg: "#ffffff",
+    ringBg: "rgba(180, 83, 9, 0.22)",
   },
 ];
+
+export function getOperatorByCity(city: TargetCityId): Operator {
+  return OPERATORS.find((op) => op.city === city) ?? OPERATORS[0];
+}
 
 const ROUTE_NAMES: Record<string, string> = {
   R1: "Purabaya-Tanjung Perak",
@@ -384,7 +683,7 @@ export function corridorHasTwoDirections(c: Corridor | null | undefined): boolea
 }
 
 const TRACKING_ALIASES: Record<string, Record<string, string>> = {
-  "3501": { SBT: "R1" },
+  "3501": { SBT: "R1", JTML1: "JTM1" },
   "5": { JTML1: "JTM1", JTML4: "JTM4" },
 };
 
@@ -399,6 +698,8 @@ export function isMergedCorridorCode(code: string, pref = "3501"): boolean {
 
 const DEFAULT_CITY_GROUPS: Record<string, string[]> = {
   "5": ["Gerbangkertosusila", "Malang Raya"],
+  "13": ["Trans Musi", "Feeder LRT"],
+  "61": ["Trans Banjarbakula", "Trans Banjarmasin", "Trans Banjarbaru"],
 };
 
 export function defaultCityGroups(pref: string): string[] {
@@ -406,13 +707,25 @@ export function defaultCityGroups(pref: string): string[] {
 }
 
 export function defaultCorridorGroup(
-  c: Pick<Corridor, "kor" | "kode" | "corridor" | "route_code" | "id" | "source_kor">,
+  c: Pick<Corridor, "kor" | "kode" | "corridor" | "route_code" | "id" | "source_kor" | "source_pref">,
   pref: string,
 ): string {
-  if (pref !== "5") return "";
   const raw = (c.source_kor?.trim() || corridorCode(c as Corridor)).toUpperCase();
-  if (raw.startsWith("JTM")) return "Gerbangkertosusila";
-  if (raw.startsWith("MLG")) return "Malang Raya";
+  if (pref === "5") {
+    if (raw.startsWith("JTM")) return "Gerbangkertosusila";
+    if (raw.startsWith("MLG")) return "Malang Raya";
+    return "";
+  }
+  if (pref === "13") {
+    if (c.source_pref === "64" || raw.endsWith("P")) return "Trans Musi";
+    return "Feeder LRT";
+  }
+  if (pref === "61") {
+    if (raw.startsWith("BKL-") || c.source_pref === "61") return "Trans Banjarbakula";
+    if (raw.startsWith("BJM-") || c.source_pref === "7") return "Trans Banjarmasin";
+    if (raw.startsWith("BJB-") || c.source_pref === "10") return "Trans Banjarbaru";
+    return "";
+  }
   return "";
 }
 

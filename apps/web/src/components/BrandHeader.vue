@@ -81,15 +81,20 @@ onBeforeUnmount(() => {
     :class="
       currentRoute.name === 'admin'
         ? 'mode-admin'
-        : currentRoute.name !== 'home'
-          ? `city-${operator.city}`
+        : currentRoute.name !== 'home' && currentRoute.name !== 'region'
+          ? [`city-${operator.city}`, { 'is-light-bar': operator.accentFg === '#0f172a' }]
           : undefined
+    "
+    :style="
+      currentRoute.name !== 'home' && currentRoute.name !== 'region' && currentRoute.name !== 'admin'
+        ? { background: operator.accent, color: operator.accentFg }
+        : undefined
     "
   >
     <button type="button" class="brand-btn" @click="onBrandClick()">
       <img class="brand-logo" :src="logoUrl" width="38" height="38" alt="ManaBus?" />
       <span class="brand-text">
-        <span class="brand-title">ManaBus?<span v-if="currentRoute.name !== 'home' && currentRoute.name !== 'admin'" class="brand-city"> ({{ operator.shortCode }})</span></span>
+        <span class="brand-title">ManaBus?<span v-if="currentRoute.name !== 'home' && currentRoute.name !== 'region' && currentRoute.name !== 'admin'" class="brand-city"> ({{ operator.shortCode }})</span></span>
         <span class="brand-sub">{{
           currentRoute.name === "admin" ? "Admin Panel" : "Pelacak transum berbasis web"
         }}</span>
@@ -188,52 +193,24 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
   transition: background-color 140ms ease, color 140ms ease;
 }
-.brand-bar.city-yogyakarta {
-  background: #eab308;
-  color: #0f172a;
-}
-.brand-bar.city-bandung {
-  background: #1d4ed8;
-  color: #ffffff;
-}
-.brand-bar.city-jatim {
-  background: #15803d;
-  color: #ffffff;
-}
-.brand-bar.city-bali {
-  background: #c2410c;
-  color: #ffffff;
-}
-.brand-bar.city-semarang {
-  background: #b91c1c;
-  color: #ffffff;
-}
-.brand-bar.city-solo {
-  background: #0f766e;
-  color: #ffffff;
-}
-.brand-bar.city-banyumas {
-  background: #0284c7;
-  color: #ffffff;
-}
 .brand-bar.mode-admin {
   background: #7f1d1d;
   color: #ffffff;
   box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.14);
 }
-.brand-bar.city-yogyakarta .brand-title {
+.brand-bar.is-light-bar .brand-title {
   color: #0f172a;
 }
-.brand-bar.city-yogyakarta .brand-city {
+.brand-bar.is-light-bar .brand-city {
   color: rgba(15, 23, 42, 0.78);
 }
-.brand-bar.city-yogyakarta .brand-sub {
+.brand-bar.is-light-bar .brand-sub {
   color: rgba(15, 23, 42, 0.75);
 }
-.brand-bar.city-yogyakarta .menu-btn {
+.brand-bar.is-light-bar .menu-btn {
   color: #0f172a;
 }
-.brand-bar.city-yogyakarta .menu-btn:hover {
+.brand-bar.is-light-bar .menu-btn:hover {
   background: rgba(15, 23, 42, 0.1);
 }
 .brand-btn {

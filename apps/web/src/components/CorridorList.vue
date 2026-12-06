@@ -13,6 +13,7 @@ import {
   corridorKey,
   defaultCityGroups,
   extraStopRoutes,
+  findCorridorByCode,
   isMergedCorridorCode,
   lookupCorridorValue,
   mergeGroupNames,
@@ -86,7 +87,8 @@ const filteredCorridors = computed(() => {
     const badge = corridorBadgeLabel(code, pref.value);
     const name = corridorDisplayName(c);
     const via = corridorDisplayVia(c) ?? "";
-    return matchesSearchQuery(query.value, [name, via, code, badge, c.origin, c.toward]);
+    const group = resolveCorridorGroup(c, pref.value);
+    return matchesSearchQuery(query.value, [name, via, code, badge, group, c.origin, c.toward]);
   });
 });
 
@@ -183,7 +185,11 @@ function stopBadgesFor(stop: BusStop): { code: string; color: string; city?: Cit
   }
   for (const extra of extraStopRoutes(stop, pref.value)) {
     if (!map.has(extra.code)) {
-      map.set(extra.code, { color: extra.color, city: extra.city });
+      const isLocal = Boolean(findCorridorByCode(corridors.value, extra.code));
+      map.set(extra.code, {
+        color: lookupCorridorValue(corridorColors.value, extra.code) ?? extra.color,
+        city: isLocal ? undefined : extra.city,
+      });
     }
   }
   return Array.from(map.entries())

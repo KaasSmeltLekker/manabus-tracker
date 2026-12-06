@@ -1,5 +1,6 @@
 mod admin;
 mod bali;
+mod bogor;
 mod crypto;
 mod public_api;
 mod socket_bridge;
@@ -7,8 +8,8 @@ mod temanbus;
 
 use admin::{
     apply_corridor_overrides, apply_leg_stop_overrides_full, apply_stop_overrides, extract_secret,
-    extract_username, resolve_upstream_leg_endpoints_with_dir, verify_secret, AdminStore, CityPopup,
-    CustomBus, CustomCorridor, CustomStop, GistConfig, MenuLink,
+    extract_username, norm_code, resolve_upstream_leg_endpoints_with_dir, verify_secret, AdminStore,
+    CityPopup, CustomBus, CustomCorridor, CustomStop, GistConfig, MenuLink,
 };
 use axum::{
     body::Bytes,
@@ -102,6 +103,7 @@ pub(crate) struct AppState {
     pub(crate) temanbus: Option<Arc<temanbus::TemanBusClient>>,
     pub(crate) temanbus_health: Option<socket_bridge::UpstreamHealth>,
     pub(crate) bali: Option<Arc<bali::BaliClient>>,
+    pub(crate) bogor: Option<Arc<bogor::BogorClient>>,
     io: SocketIo,
     token_cache: RwLock<Option<(String, Instant)>>,
     token_refresh_lock: Mutex<()>,
@@ -289,6 +291,10 @@ async fn main() -> anyhow::Result<()> {
     if let Some(b) = bali.as_ref() {
         b.clone().spawn_poller(io.clone(), live.clone());
     }
+    let bogor = bogor::BogorClient::from_env(http.clone());
+    if let Some(bg) = bogor.as_ref() {
+        bg.clone().spawn_poller(io.clone(), live.clone());
+    }
 
     let state = Arc::new(AppState {
         http,
@@ -305,6 +311,7 @@ async fn main() -> anyhow::Result<()> {
         temanbus,
         temanbus_health,
         bali,
+        bogor,
         io,
         token_cache: RwLock::new(None),
         token_refresh_lock: Mutex::new(()),
@@ -355,6 +362,22 @@ async fn main() -> anyhow::Result<()> {
                 warm_entry(&warm_state, "routes:59".into(), || fetch_routes_merged(&warm_state, "59")),
                 warm_entry(&warm_state, "corridors:60".into(), || fetch_corridors_merged(&warm_state, "60")),
                 warm_entry(&warm_state, "routes:60".into(), || fetch_routes_merged(&warm_state, "60")),
+            );
+        }
+        for pref in ["3", "4", "6", "7", "9", "10", "11", "12", "13", "70", "3502"] {
+            warm_entry(&warm_state, format!("corridors:{pref}"), || fetch_corridors_merged(&warm_state, pref)).await;
+            warm_entry(&warm_state, format!("routes:{pref}"), || fetch_routes_merged(&warm_state, pref)).await;
+        }
+        if warm_state.temanbus.is_some() {
+            for pref in ["61", "64", "71", "100"] {
+                warm_entry(&warm_state, format!("corridors:{pref}"), || fetch_corridors_merged(&warm_state, pref)).await;
+                warm_entry(&warm_state, format!("routes:{pref}"), || fetch_routes_merged(&warm_state, pref)).await;
+            }
+        }
+        if warm_state.bogor.is_some() {
+            tokio::join!(
+                warm_entry(&warm_state, "corridors:68".into(), || fetch_corridors_merged(&warm_state, "68")),
+                warm_entry(&warm_state, "routes:68".into(), || fetch_routes_merged(&warm_state, "68")),
             );
         }
         tracing::info!("cache prewarmed");
@@ -747,7 +770,44 @@ async fn fetch_temanbus_raw_stops(
     .await
 }
 
+async fn fetch_bogor_raw_routes(state: &AppState) -> anyhow::Result<Value> {
+    let client = state
+        .bogor
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("bogor disabled"))?;
+    fetch_with_cache(state, "raw:bg:routes".into(), || client.fetch_routes()).await
+}
+
+async fn fetch_bogor_raw_stops(state: &AppState) -> anyhow::Result<Value> {
+    let client = state
+        .bogor
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("bogor disabled"))?;
+    fetch_with_cache(state, "raw:bg:stops".into(), || client.fetch_stops()).await
+}
+
 async fn fetch_raw_cached(state: &AppState, endpoint: &str, pref: &str) -> anyhow::Result<Value> {
+    if pref == "68" && state.bogor.is_some() {
+        if endpoint == "getCorridor" {
+            let raw = fetch_bogor_raw_routes(state).await?;
+            return Ok(temanbus::routes_to_corridors(&raw, pref));
+        }
+        if endpoint == "getRoutes" {
+            return fetch_bogor_raw_stops(state).await;
+        }
+    }
+    if pref == "61" && matches!(endpoint, "getCorridor" | "getRoutes") {
+        return fetch_with_cache(state, format!("raw:{endpoint}:61"), || {
+            fetch_da_merged_raw(state, endpoint)
+        })
+        .await;
+    }
+    if pref == "13" && matches!(endpoint, "getCorridor" | "getRoutes") {
+        return fetch_with_cache(state, format!("raw:{endpoint}:13"), || {
+            fetch_bg_merged_raw(state, endpoint)
+        })
+        .await;
+    }
     if let Some(bts_id) = temanbus::bts_id_for_pref(pref) {
         if endpoint == "getCorridor" {
             let raw = fetch_temanbus_raw_routes(state, bts_id, pref).await?;
@@ -872,6 +932,13 @@ async fn fetch_route_corridor_upstream(
     origin: &str,
     toward: &str,
 ) -> anyhow::Result<Value> {
+    if pref == "68" && state.bogor.is_some() {
+        let (routes, stops) = tokio::try_join!(
+            fetch_bogor_raw_routes(state),
+            fetch_bogor_raw_stops(state),
+        )?;
+        return Ok(temanbus::route_corridor_stops(&routes, &stops, kor, origin, toward));
+    }
     if pref == "15" {
         if let Some(client) = state.bali.as_ref() {
             let upstream_pref = match fetch_raw_cached(state, "getCorridor", "15").await {
@@ -883,6 +950,45 @@ async fn fetch_route_corridor_upstream(
                 .await;
         }
     }
+    if pref == "61" {
+        let kor_up = kor.trim().to_ascii_uppercase();
+        if let Some(raw_kor) = kor_up.strip_prefix("BJM-") {
+            let mut parsed =
+                fetch_brt_route_corridor(state, "7", raw_kor, origin, toward).await?;
+            rewrite_leg_stops_tagged(&mut parsed, "61", "7", "bjm", Some("BJM"));
+            return Ok(parsed);
+        }
+        if let Some(raw_kor) = kor_up.strip_prefix("BJB-") {
+            let mut parsed =
+                fetch_brt_route_corridor(state, "10", raw_kor, origin, toward).await?;
+            rewrite_leg_stops_tagged(&mut parsed, "61", "10", "bjb", Some("BJB"));
+            return Ok(parsed);
+        }
+        let raw_kor = kor_up.strip_prefix("BKL-").unwrap_or(&kor_up);
+        let (routes, stops) = tokio::try_join!(
+            fetch_temanbus_raw_routes(state, "27", "61"),
+            fetch_temanbus_raw_stops(state, "27", "61"),
+        )?;
+        let mut parsed = temanbus::route_corridor_stops(&routes, &stops, raw_kor, origin, toward);
+        rewrite_leg_stops_tagged(&mut parsed, "61", "61", "bkl", Some("BKL"));
+        return Ok(parsed);
+    }
+    if pref == "13" && state.temanbus.is_some() {
+        if let Ok(tm_routes) = fetch_temanbus_raw_routes(state, "44", "64").await {
+            let tm_corridors = temanbus::routes_to_corridors(&tm_routes, "64");
+            let target = norm_code(kor);
+            let is_tm = tm_corridors
+                .get("data")
+                .and_then(Value::as_array)
+                .is_some_and(|rows| rows.iter().any(|r| norm_code(jtm_corridor_code(r)) == target));
+            if is_tm {
+                let stops = fetch_temanbus_raw_stops(state, "44", "64").await?;
+                let mut parsed = temanbus::route_corridor_stops(&tm_routes, &stops, kor, origin, toward);
+                rewrite_leg_stops_tagged(&mut parsed, "13", "64", "tm", None);
+                return Ok(parsed);
+            }
+        }
+    }
     if let Some(bts_id) = temanbus::bts_id_for_pref(pref) {
         let (routes, stops) = tokio::try_join!(
             fetch_temanbus_raw_routes(state, bts_id, pref),
@@ -890,10 +996,29 @@ async fn fetch_route_corridor_upstream(
         )?;
         return Ok(temanbus::route_corridor_stops(&routes, &stops, kor, origin, toward));
     }
+    let upstream_pref = if pref == "3501" && socket_bridge::is_sby_mirrored_jtm_kor(kor) {
+        "5"
+    } else {
+        pref
+    };
+    let mut parsed = fetch_brt_route_corridor(state, upstream_pref, kor, origin, toward).await?;
+    if pref == "3501" && upstream_pref == "5" {
+        rewrite_mirrored_jtm_leg_stops(&mut parsed);
+    }
+    Ok(parsed)
+}
+
+async fn fetch_brt_route_corridor(
+    state: &AppState,
+    upstream_pref: &str,
+    kor: &str,
+    origin: &str,
+    toward: &str,
+) -> anyhow::Result<Value> {
     let token = get_gps_token(state).await?;
     let form = format!(
         "pref={}&kor={}&toward={}&origin={}",
-        encode_form_component(pref),
+        encode_form_component(upstream_pref),
         encode_form_component(kor),
         encode_form_component(toward),
         encode_form_component(origin),
@@ -962,17 +1087,415 @@ pub(crate) async fn fetch_route_corridor_raw(
     fetch_route_corridor_upstream(state, pref, &q.kor, &q.origin, &q.toward).await
 }
 
-pub(crate) async fn fetch_with_pref(state: &AppState, endpoint: &str, pref: &str) -> anyhow::Result<Value> {
-    if pref == "15" {
-        if let Some(client) = state.bali.as_ref() {
-            if endpoint == "getCorridor" {
-                return client.fetch_corridors().await;
-            }
-            if endpoint == "getRoutes" {
-                return client.fetch_stops().await;
+fn jtm_corridor_code(row: &Value) -> &str {
+    ["kor", "kode", "corridor", "route_code", "id"]
+        .into_iter()
+        .find_map(|k| row.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("")
+}
+
+fn filter_jtm_in_koridor(obj: &mut serde_json::Map<String, Value>) {
+    let raw_in = obj
+        .get("in_koridor")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let raw_colors = obj
+        .get("color_koridor")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let colors: Vec<&str> = raw_colors.split('|').collect();
+    let mut kept_kors = Vec::new();
+    let mut kept_colors = Vec::new();
+    for (idx, code) in raw_in.split('|').enumerate() {
+        let trimmed = code.trim();
+        if socket_bridge::is_sby_mirrored_jtm_kor(trimmed) {
+            kept_kors.push(trimmed.to_ascii_uppercase());
+            if let Some(col) = colors.get(idx) {
+                let col_trimmed = col.trim();
+                if !col_trimmed.is_empty() {
+                    kept_colors.push(col_trimmed.to_string());
+                }
             }
         }
     }
+    if kept_kors.is_empty() {
+        if let Some(kor) = obj.get("kor").and_then(Value::as_str).map(str::trim) {
+            if socket_bridge::is_sby_mirrored_jtm_kor(kor) {
+                kept_kors.push(kor.to_ascii_uppercase());
+            }
+        }
+    }
+    if !kept_kors.is_empty() {
+        obj.insert("in_koridor".into(), Value::String(kept_kors.join("|")));
+    } else if obj.contains_key("in_koridor") {
+        obj.insert("in_koridor".into(), Value::String(String::new()));
+    }
+    if obj.contains_key("color_koridor") {
+        obj.insert("color_koridor".into(), Value::String(kept_colors.join("|")));
+    }
+}
+
+fn prefix_mirrored_jtm_sh_id(obj: &mut serde_json::Map<String, Value>) {
+    if let Some(sh_id) = obj.get("sh_id").and_then(Value::as_str).map(str::trim) {
+        if !sh_id.is_empty() && !sh_id.starts_with("jtm:") {
+            obj.insert("sh_id".into(), Value::String(format!("jtm:{sh_id}")));
+        }
+    }
+}
+
+fn normalize_mirrored_jtm_stop(row: &Value) -> Option<Value> {
+    let mut obj = row.as_object()?.clone();
+    let kor_is_mirrored = obj
+        .get("kor")
+        .and_then(Value::as_str)
+        .is_some_and(socket_bridge::is_sby_mirrored_jtm_kor);
+    let has_mirrored_in_kor = obj
+        .get("in_koridor")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.split('|').any(socket_bridge::is_sby_mirrored_jtm_kor));
+    if !kor_is_mirrored && !has_mirrored_in_kor {
+        return None;
+    }
+    obj.insert("pref".into(), Value::String("3501".into()));
+    obj.insert("source_pref".into(), Value::String("5".into()));
+    prefix_mirrored_jtm_sh_id(&mut obj);
+    filter_jtm_in_koridor(&mut obj);
+    if !kor_is_mirrored {
+        if let Some(first) = obj
+            .get("in_koridor")
+            .and_then(Value::as_str)
+            .and_then(|s| s.split('|').next())
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("kor".into(), Value::String(first.to_string()));
+        }
+    }
+    Some(Value::Object(obj))
+}
+
+fn merge_sby_jtm_corridors(sby: &mut Value, jtm: &Value) {
+    let Some(sby_rows) = sby.get_mut("data").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let Some(jtm_rows) = jtm.get("data").and_then(Value::as_array) else {
+        return;
+    };
+    let mut seen: HashSet<String> = sby_rows
+        .iter()
+        .map(|row| norm_code(jtm_corridor_code(row)))
+        .filter(|c| !c.is_empty())
+        .collect();
+    for row in jtm_rows {
+        let code = jtm_corridor_code(row);
+        if !socket_bridge::is_sby_mirrored_jtm_kor(code) {
+            continue;
+        }
+        let norm = norm_code(code);
+        if !seen.insert(norm) {
+            continue;
+        }
+        if let Some(mut obj) = row.as_object().cloned() {
+            obj.insert("pref".into(), Value::String("3501".into()));
+            obj.insert("source_pref".into(), Value::String("5".into()));
+            sby_rows.push(Value::Object(obj));
+        }
+    }
+}
+
+fn merge_sby_jtm_stops(sby: &mut Value, jtm: &Value) {
+    let Some(sby_rows) = sby.get_mut("data").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let Some(jtm_rows) = jtm.get("data").and_then(Value::as_array) else {
+        return;
+    };
+    for row in jtm_rows {
+        if let Some(normalized) = normalize_mirrored_jtm_stop(row) {
+            sby_rows.push(normalized);
+        }
+    }
+}
+
+fn rewrite_mirrored_jtm_leg_stops(payload: &mut Value) {
+    let Some(rows) = payload.get_mut("data").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for row in rows {
+        if let Some(obj) = row.as_object_mut() {
+            obj.insert("pref".into(), Value::String("3501".into()));
+            obj.insert("source_pref".into(), Value::String("5".into()));
+            prefix_mirrored_jtm_sh_id(obj);
+            filter_jtm_in_koridor(obj);
+        }
+    }
+}
+
+fn prefix_pipe_codes(raw: &str, prefix: &str) -> String {
+    let needle = format!("{}-", prefix.to_ascii_uppercase());
+    raw.split('|')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let up = s.to_ascii_uppercase();
+            if up.starts_with(&needle) {
+                up
+            } else {
+                format!("{prefix}-{up}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+fn prefix_obj_sh_id(obj: &mut serde_json::Map<String, Value>, sh_prefix: &str) {
+    let needle = format!("{sh_prefix}:");
+    if let Some(sh_id) = obj.get("sh_id").and_then(Value::as_str).map(str::trim) {
+        if !sh_id.is_empty() && !sh_id.starts_with(&needle) {
+            obj.insert("sh_id".into(), Value::String(format!("{sh_prefix}:{sh_id}")));
+        }
+    }
+}
+
+fn tag_corridor_rows(
+    payload: &Value,
+    target_pref: &str,
+    source_pref: &str,
+    kor_prefix: Option<&str>,
+) -> Vec<Value> {
+    let rows = payload
+        .get("data")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(mut obj) = row.as_object().cloned() else {
+            continue;
+        };
+        obj.insert("pref".into(), Value::String(target_pref.into()));
+        obj.insert("source_pref".into(), Value::String(source_pref.into()));
+        if let Some(prefix) = kor_prefix {
+            let code = jtm_corridor_code(row).to_ascii_uppercase();
+            if !code.is_empty() {
+                let needle = format!("{}-", prefix.to_ascii_uppercase());
+                let tagged = if code.starts_with(&needle) {
+                    code.clone()
+                } else {
+                    format!("{prefix}-{code}")
+                };
+                obj.insert("source_kor".into(), Value::String(tagged));
+            }
+        }
+        out.push(Value::Object(obj));
+    }
+    out
+}
+
+fn tag_stop_row_obj(
+    obj: &mut serde_json::Map<String, Value>,
+    target_pref: &str,
+    source_pref: &str,
+    sh_prefix: &str,
+    kor_prefix: Option<&str>,
+) {
+    obj.insert("pref".into(), Value::String(target_pref.into()));
+    obj.insert("source_pref".into(), Value::String(source_pref.into()));
+    prefix_obj_sh_id(obj, sh_prefix);
+    if let Some(prefix) = kor_prefix {
+        if let Some(kor) = obj.get("kor").and_then(Value::as_str).map(str::trim) {
+            if !kor.is_empty() {
+                obj.insert("kor".into(), Value::String(prefix_pipe_codes(kor, prefix)));
+            }
+        }
+        if let Some(in_kor) = obj.get("in_koridor").and_then(Value::as_str).map(str::trim) {
+            if !in_kor.is_empty() {
+                obj.insert(
+                    "in_koridor".into(),
+                    Value::String(prefix_pipe_codes(in_kor, prefix)),
+                );
+            }
+        }
+    }
+}
+
+fn tag_stop_rows(
+    payload: &Value,
+    target_pref: &str,
+    source_pref: &str,
+    sh_prefix: &str,
+    kor_prefix: Option<&str>,
+) -> Vec<Value> {
+    let rows = payload
+        .get("data")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if let Some(mut obj) = row.as_object().cloned() {
+            tag_stop_row_obj(&mut obj, target_pref, source_pref, sh_prefix, kor_prefix);
+            out.push(Value::Object(obj));
+        }
+    }
+    out
+}
+
+fn rewrite_leg_stops_tagged(
+    payload: &mut Value,
+    target_pref: &str,
+    source_pref: &str,
+    sh_prefix: &str,
+    kor_prefix: Option<&str>,
+) {
+    let Some(rows) = payload.get_mut("data").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for row in rows {
+        if let Some(obj) = row.as_object_mut() {
+            tag_stop_row_obj(obj, target_pref, source_pref, sh_prefix, kor_prefix);
+        }
+    }
+}
+
+fn merge_da_corridors_and_stops(
+    endpoint: &str,
+    bkl: Option<Value>,
+    bjm: Option<Value>,
+    bjb: Option<Value>,
+) -> Value {
+    let mut merged = Vec::new();
+    for (src_pref, sh_prefix, kor_prefix, val) in [
+        ("61", "bkl", "BKL", bkl),
+        ("7", "bjm", "BJM", bjm),
+        ("10", "bjb", "BJB", bjb),
+    ] {
+        let Some(payload) = val else { continue };
+        if endpoint == "getCorridor" {
+            merged.extend(tag_corridor_rows(&payload, "61", src_pref, Some(kor_prefix)));
+        } else {
+            merged.extend(tag_stop_rows(&payload, "61", src_pref, sh_prefix, Some(kor_prefix)));
+        }
+    }
+    serde_json::json!({ "status": 1, "message": "Success", "data": merged })
+}
+
+fn merge_bg_corridors_and_stops(
+    endpoint: &str,
+    feeder: Option<Value>,
+    trans_musi: Option<Value>,
+) -> Value {
+    let mut merged = Vec::new();
+    if endpoint == "getCorridor" {
+        let mut seen = HashSet::new();
+        for (src_pref, payload_opt) in [("64", trans_musi), ("13", feeder)] {
+            let Some(payload) = payload_opt else { continue };
+            for row in tag_corridor_rows(&payload, "13", src_pref, None) {
+                let code = norm_code(jtm_corridor_code(&row));
+                if !code.is_empty() && seen.insert(code) {
+                    merged.push(row);
+                }
+            }
+        }
+    } else {
+        if let Some(f) = feeder {
+            if let Some(rows) = f.get("data").and_then(Value::as_array) {
+                merged.extend(rows.iter().cloned());
+            }
+        }
+        if let Some(tm) = trans_musi {
+            merged.extend(tag_stop_rows(&tm, "13", "64", "tm", None));
+        }
+    }
+    serde_json::json!({ "status": 1, "message": "Success", "data": merged })
+}
+
+async fn fetch_da_merged_raw(state: &AppState, endpoint: &str) -> anyhow::Result<Value> {
+    let bkl_fut = async {
+        if state.temanbus.is_none() {
+            return Ok(None);
+        }
+        if endpoint == "getCorridor" {
+            fetch_temanbus_raw_routes(state, "27", "61")
+                .await
+                .map(|raw| Some(temanbus::routes_to_corridors(&raw, "61")))
+        } else {
+            fetch_temanbus_raw_stops(state, "27", "61").await.map(Some)
+        }
+    };
+    let bjm_fut = fetch_with_cache(state, format!("raw:{endpoint}:7"), || {
+        fetch_gps_raw(state, endpoint, "7")
+    });
+    let bjb_fut = fetch_with_cache(state, format!("raw:{endpoint}:10"), || {
+        fetch_gps_raw(state, endpoint, "10")
+    });
+    let (bkl_res, bjm_res, bjb_res) = tokio::join!(bkl_fut, bjm_fut, bjb_fut);
+    let bkl = match bkl_res {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(%endpoint, "DA BKL upstream failed: {e:#}");
+            None
+        }
+    };
+    let bjm = match bjm_res {
+        Ok(v) => Some(v),
+        Err(e) => {
+            tracing::warn!(%endpoint, "DA BJM upstream failed: {e:#}");
+            None
+        }
+    };
+    let bjb = match bjb_res {
+        Ok(v) => Some(v),
+        Err(e) => {
+            tracing::warn!(%endpoint, "DA BJB upstream failed: {e:#}");
+            None
+        }
+    };
+    if bkl.is_none() && bjm.is_none() && bjb.is_none() {
+        anyhow::bail!("all DA upstreams failed for {endpoint}");
+    }
+    Ok(merge_da_corridors_and_stops(endpoint, bkl, bjm, bjb))
+}
+
+async fn fetch_bg_merged_raw(state: &AppState, endpoint: &str) -> anyhow::Result<Value> {
+    let feeder_fut = fetch_with_cache(state, format!("raw:{endpoint}:13:brt"), || {
+        fetch_gps_raw(state, endpoint, "13")
+    });
+    let tm_fut = async {
+        if state.temanbus.is_none() {
+            return Ok(None);
+        }
+        if endpoint == "getCorridor" {
+            fetch_temanbus_raw_routes(state, "44", "64")
+                .await
+                .map(|raw| Some(temanbus::routes_to_corridors(&raw, "64")))
+        } else {
+            fetch_temanbus_raw_stops(state, "44", "64").await.map(Some)
+        }
+    };
+    let (feeder_res, tm_res) = tokio::join!(feeder_fut, tm_fut);
+    let feeder = match feeder_res {
+        Ok(v) => Some(v),
+        Err(e) => {
+            tracing::warn!(%endpoint, "BG feeder upstream failed: {e:#}");
+            None
+        }
+    };
+    let trans_musi = match tm_res {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(%endpoint, "BG trans-musi upstream failed: {e:#}");
+            None
+        }
+    };
+    if feeder.is_none() && trans_musi.is_none() {
+        anyhow::bail!("all BG upstreams failed for {endpoint}");
+    }
+    Ok(merge_bg_corridors_and_stops(endpoint, feeder, trans_musi))
+}
+
+async fn fetch_gps_raw(state: &AppState, endpoint: &str, pref: &str) -> anyhow::Result<Value> {
     let token = get_gps_token(state).await?;
     let body = state
         .gps_key
@@ -994,6 +1517,48 @@ pub(crate) async fn fetch_with_pref(state: &AppState, endpoint: &str, pref: &str
         anyhow::bail!("upstream status {status}");
     }
     Ok(resp.json::<Value>().await?)
+}
+
+pub(crate) async fn fetch_with_pref(state: &AppState, endpoint: &str, pref: &str) -> anyhow::Result<Value> {
+    if pref == "15" {
+        if let Some(client) = state.bali.as_ref() {
+            if endpoint == "getCorridor" {
+                return client.fetch_corridors().await;
+            }
+            if endpoint == "getRoutes" {
+                return client.fetch_stops().await;
+            }
+        }
+    }
+    if pref == "3501" && matches!(endpoint, "getCorridor" | "getRoutes") {
+        let (sby_res, jtm_res) = tokio::join!(
+            fetch_gps_raw(state, endpoint, "3501"),
+            fetch_with_cache(state, format!("raw:{endpoint}:5"), || {
+                fetch_gps_raw(state, endpoint, "5")
+            }),
+        );
+        let mut sby = sby_res?;
+        match jtm_res {
+            Ok(jtm) => {
+                if endpoint == "getCorridor" {
+                    merge_sby_jtm_corridors(&mut sby, &jtm);
+                } else {
+                    merge_sby_jtm_stops(&mut sby, &jtm);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(%endpoint, "failed to merge JTM1/2/5 into Surabaya: {e:#}");
+            }
+        }
+        return Ok(sby);
+    }
+    if pref == "13" && matches!(endpoint, "getCorridor" | "getRoutes") {
+        return fetch_bg_merged_raw(state, endpoint).await;
+    }
+    if pref == "61" && matches!(endpoint, "getCorridor" | "getRoutes") {
+        return fetch_da_merged_raw(state, endpoint).await;
+    }
+    fetch_gps_raw(state, endpoint, pref).await
 }
 
 fn find_env_file(initial: Option<&FsPath>) -> Option<PathBuf> {
@@ -1872,8 +2437,10 @@ async fn admin_reset_city(
 #[cfg(test)]
 mod tests {
     use super::{
-        cache_insert, client_ip_key, is_fresh, is_stale, parse_admin_accounts_from_map,
-        parse_cors_origins, parse_env_file, resolve_pref, AdminRateLimiter, CachedEntry,
+        cache_insert, client_ip_key, is_fresh, is_stale, merge_bg_corridors_and_stops,
+        merge_da_corridors_and_stops, merge_sby_jtm_corridors, merge_sby_jtm_stops,
+        parse_admin_accounts_from_map, parse_cors_origins, parse_env_file, resolve_pref,
+        rewrite_leg_stops_tagged, rewrite_mirrored_jtm_leg_stops, AdminRateLimiter, CachedEntry,
         ADMIN_MAX_FAILS, CACHE_FRESH_TTL, CACHE_STALE_TTL, MAX_CACHE_ENTRIES,
     };
     use axum::body::Bytes;
@@ -2004,5 +2571,121 @@ mod tests {
         assert_eq!(client_ip_key(&headers, peer, true), "203.0.113.8");
         headers.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.12"));
         assert_eq!(client_ip_key(&headers, peer, true), "203.0.113.12");
+    }
+
+    #[test]
+    fn merges_jtm1_2_5_corridors_stops_and_legs_into_surabaya() {
+        let mut sby_cor = serde_json::json!({
+            "data": [{ "id": "1", "kor": "R1", "pref": "3501" }]
+        });
+        let jtm_cor = serde_json::json!({
+            "data": [
+                { "id": "323", "kor": "JTM1", "pref": "5" },
+                { "id": "245", "kor": "JTML1", "pref": "5" },
+                { "id": "188", "kor": "JTM2", "pref": "5" },
+                { "id": "999", "kor": "JTM3", "pref": "5" },
+                { "id": "273", "kor": "JTM5", "pref": "5" },
+                { "id": "888", "kor": "MLG1", "pref": "5" }
+            ]
+        });
+        merge_sby_jtm_corridors(&mut sby_cor, &jtm_cor);
+        let rows = sby_cor["data"].as_array().unwrap();
+        let codes: Vec<&str> = rows.iter().map(|r| r["kor"].as_str().unwrap()).collect();
+        assert_eq!(codes, vec!["R1", "JTM1", "JTML1", "JTM2", "JTM5"]);
+        assert_eq!(rows[1]["pref"], "3501");
+        assert_eq!(rows[1]["source_pref"], "5");
+
+        let mut sby_stops = serde_json::json!({
+            "data": [{ "sh_id": "0040417", "sh_name": "Halte Darma Mulya B", "kor": "FD4", "pref": "3501" }]
+        });
+        let jtm_stops = serde_json::json!({
+            "data": [
+                {
+                    "sh_id": "0040417",
+                    "sh_name": "Rambu Pogot",
+                    "kor": "JTM1",
+                    "in_koridor": "JTM1|JTM3|JTM6|JTML1|JTML4",
+                    "color_koridor": "#36780a|#e65100|#e8a3c2|#870f87|#e147c5",
+                    "pref": "5"
+                },
+                {
+                    "sh_id": "0009001",
+                    "sh_name": "Halte Mojokerto",
+                    "kor": "JTM3",
+                    "in_koridor": "JTM3",
+                    "color_koridor": "#e65100",
+                    "pref": "5"
+                }
+            ]
+        });
+        merge_sby_jtm_stops(&mut sby_stops, &jtm_stops);
+        let stop_rows = sby_stops["data"].as_array().unwrap();
+        assert_eq!(stop_rows.len(), 2);
+        assert_eq!(stop_rows[0]["sh_id"], "0040417");
+        assert_eq!(stop_rows[1]["sh_id"], "jtm:0040417");
+        assert_eq!(stop_rows[1]["pref"], "3501");
+        assert_eq!(stop_rows[1]["source_pref"], "5");
+        assert_eq!(stop_rows[1]["in_koridor"], "JTM1|JTML1");
+        assert_eq!(stop_rows[1]["color_koridor"], "#36780a|#870f87");
+
+        let mut leg = serde_json::json!({
+            "data": [{
+                "sh_id": "0008018",
+                "kor": "JTM1",
+                "in_koridor": "JTM1|JTM6|JTML1",
+                "color_koridor": "#36780a|#e8a3c2|#870f87",
+                "pref": "5"
+            }]
+        });
+        rewrite_mirrored_jtm_leg_stops(&mut leg);
+        assert_eq!(leg["data"][0]["sh_id"], "jtm:0008018");
+        assert_eq!(leg["data"][0]["pref"], "3501");
+        assert_eq!(leg["data"][0]["in_koridor"], "JTM1|JTML1");
+        assert_eq!(leg["data"][0]["color_koridor"], "#36780a|#870f87");
+    }
+
+    #[test]
+    fn merges_da_and_bg_corridors_stops_and_legs() {
+        let da_cor = merge_da_corridors_and_stops(
+            "getCorridor",
+            Some(serde_json::json!({ "data": [{ "id": "1", "kor": "K2", "pref": "61" }] })),
+            Some(serde_json::json!({ "data": [{ "id": "2", "kor": "1", "pref": "7" }] })),
+            Some(serde_json::json!({ "data": [{ "id": "3", "kor": "K2", "pref": "10" }] })),
+        );
+        let da_rows = da_cor["data"].as_array().unwrap();
+        assert_eq!(da_rows.len(), 3);
+        assert_eq!(da_rows[0]["kor"], "K2");
+        assert_eq!(da_rows[0]["source_kor"], "BKL-K2");
+        assert_eq!(da_rows[1]["source_kor"], "BJM-1");
+        assert_eq!(da_rows[2]["kor"], "K2");
+        assert_eq!(da_rows[2]["source_kor"], "BJB-K2");
+
+        let da_stops = merge_da_corridors_and_stops(
+            "getRoutes",
+            Some(serde_json::json!({ "data": [{ "sh_id": "100", "kor": "K2", "in_koridor": "K2|K3" }] })),
+            None,
+            Some(serde_json::json!({ "data": [{ "sh_id": "100", "kor": "K2", "in_koridor": "K2" }] })),
+        );
+        let da_s = da_stops["data"].as_array().unwrap();
+        assert_eq!(da_s[0]["sh_id"], "bkl:100");
+        assert_eq!(da_s[0]["in_koridor"], "BKL-K2|BKL-K3");
+        assert_eq!(da_s[1]["sh_id"], "bjb:100");
+        assert_eq!(da_s[1]["kor"], "BJB-K2");
+
+        let bg_cor = merge_bg_corridors_and_stops(
+            "getCorridor",
+            Some(serde_json::json!({ "data": [{ "id": "1", "kor": "K1F", "pref": "13" }] })),
+            Some(serde_json::json!({ "data": [{ "id": "2", "kor": "K2P", "pref": "64" }] })),
+        );
+        let bg_rows = bg_cor["data"].as_array().unwrap();
+        assert_eq!(bg_rows[0]["kor"], "K2P");
+        assert_eq!(bg_rows[0]["pref"], "13");
+        assert_eq!(bg_rows[0]["source_pref"], "64");
+        assert_eq!(bg_rows[1]["kor"], "K1F");
+
+        let mut leg = serde_json::json!({ "data": [{ "sh_id": "55", "kor": "K2", "in_koridor": "K2" }] });
+        rewrite_leg_stops_tagged(&mut leg, "61", "10", "bjb", Some("BJB"));
+        assert_eq!(leg["data"][0]["sh_id"], "bjb:55");
+        assert_eq!(leg["data"][0]["kor"], "BJB-K2");
     }
 }

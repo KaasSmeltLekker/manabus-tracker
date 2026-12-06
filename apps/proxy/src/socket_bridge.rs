@@ -31,6 +31,7 @@ const OPERATORS: &[(&str, i64)] = &[
     ("61", 8 * 3600),
     ("63", 7 * 3600),
     ("64", 7 * 3600),
+    ("68", 7 * 3600),
     ("70", 7 * 3600),
     ("71", 8 * 3600),
     ("100", 8 * 3600),
@@ -64,7 +65,7 @@ pub struct Bus {
     pub stopped_s: i64,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone)]
 pub(crate) struct RawBus {
     pub(crate) id: String,
     #[serde(default)]
@@ -290,6 +291,89 @@ impl LiveCache {
         entry.bus.stale = true;
         Some(entry.bus)
     }
+
+    pub(crate) fn remove_bus_if_present(&self, pref: &str, id: &str) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(buses) = map.get_mut(pref) {
+            buses.remove(id);
+        }
+    }
+
+    /// Mirrors pref "5" (Trans Jatim) buses on JTM1/JTML1/JTM2/JTM5 into pref "3501" (Surabaya).
+    pub(crate) fn ingest_mirrored_jtm_into_sby(
+        &self,
+        pref: &str,
+        raw: &RawBus,
+        now: i64,
+    ) -> Option<Bus> {
+        if pref != "5" {
+            return None;
+        }
+        if raw.kor.as_deref().is_some_and(is_sby_mirrored_jtm_kor) {
+            let mut sby_raw = raw.clone();
+            sby_raw.new_shel_t = prefix_stop_id("jtm", sby_raw.new_shel_t);
+            sby_raw.old_shel_t = prefix_stop_id("jtm", sby_raw.old_shel_t);
+            self.ingest("3501", sby_raw, now)
+        } else {
+            self.remove_bus_if_present("3501", &raw.id);
+            None
+        }
+    }
+
+    /// Mirrors pref "7" (Trans Banjarmasin) and "10" (Trans Banjarbaru) into pref "61" (DA).
+    pub(crate) fn ingest_mirrored_da_into_61(
+        &self,
+        pref: &str,
+        raw: &RawBus,
+        now: i64,
+    ) -> Option<Bus> {
+        let (kor_prefix, stop_prefix) = match pref {
+            "7" => ("BJM", "bjm"),
+            "10" => ("BJB", "bjb"),
+            _ => return None,
+        };
+        let mut da_raw = raw.clone();
+        da_raw.kor = prefix_corridor_code(kor_prefix, da_raw.kor);
+        da_raw.new_shel_t = prefix_stop_id(stop_prefix, da_raw.new_shel_t);
+        da_raw.old_shel_t = prefix_stop_id(stop_prefix, da_raw.old_shel_t);
+        self.ingest("61", da_raw, now)
+    }
+}
+
+pub(crate) fn is_sby_mirrored_jtm_kor(kor: &str) -> bool {
+    matches!(
+        kor.trim().to_ascii_uppercase().as_str(),
+        "JTM1" | "JTML1" | "JTM2" | "JTM5"
+    )
+}
+
+pub(crate) fn prefix_corridor_code(prefix: &str, kor: Option<String>) -> Option<String> {
+    kor.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let needle = format!("{}-", prefix.to_ascii_uppercase());
+        if trimmed.to_ascii_uppercase().starts_with(&needle) {
+            Some(trimmed.to_ascii_uppercase())
+        } else {
+            Some(format!("{prefix}-{}", trimmed.to_ascii_uppercase()))
+        }
+    })
+}
+
+pub(crate) fn prefix_stop_id(prefix: &str, val: Option<String>) -> Option<String> {
+    val.and_then(|s| {
+        let trimmed = s.trim();
+        let needle = format!("{prefix}:");
+        if trimmed.is_empty() {
+            None
+        } else if trimmed.starts_with(&needle) {
+            Some(trimmed.to_string())
+        } else {
+            Some(format!("{prefix}:{trimmed}"))
+        }
+    })
 }
 
 pub fn broadcast_bus(io: &SocketIo, bus: &Bus) {
@@ -474,8 +558,14 @@ async fn connect_upstream(
                 for v in values {
                     match serde_json::from_value::<RawBus>(v) {
                         Ok(raw) => {
+                            if let Some(sby_bus) = cache.ingest_mirrored_jtm_into_sby(pref, &raw, now) {
+                                broadcast_bus(&io, &sby_bus);
+                            }
+                            if let Some(da_bus) = cache.ingest_mirrored_da_into_61(pref, &raw, now) {
+                                broadcast_bus(&io, &da_bus);
+                            }
                             if let Some(bus) = cache.ingest(pref, raw, now) {
-                                let _ = io.to(room(pref)).emit("bus", &bus);
+                                broadcast_bus(&io, &bus);
                             }
                         }
                         Err(e) => tracing::debug!(%pref, "unparseable bus: {e}"),
@@ -549,5 +639,90 @@ mod tests {
         s2.dt_server = Some("2026-11-19 19:51:49".into());
         let b2 = cache.ingest("3501", s2, fix + 630).unwrap();
         assert_eq!(b2.stopped_s, 0);
+    }
+
+    #[test]
+    fn mirrors_jtm1_2_5_into_surabaya_and_clears_reassigned() {
+        let cache = LiveCache::default();
+        let now = 1_795_092_081;
+
+        let mut jtm1 = sample();
+        jtm1.id = "jtm-bus-1".into();
+        jtm1.kor = Some("JTM1".into());
+        jtm1.new_shel_t = Some("0008018".into());
+        jtm1.old_shel_t = Some("".into());
+        assert!(cache.ingest_mirrored_jtm_into_sby("5", &jtm1, now).is_some());
+        assert!(cache.ingest("5", jtm1, now).is_some());
+
+        let mut jtml1 = sample();
+        jtml1.id = "jtm-bus-l1".into();
+        jtml1.kor = Some("JTML1".into());
+        assert!(cache.ingest_mirrored_jtm_into_sby("5", &jtml1, now).is_some());
+        assert!(cache.ingest("5", jtml1, now).is_some());
+
+        let mut jtm2 = sample();
+        jtm2.id = "jtm-bus-2".into();
+        jtm2.kor = Some("JTM2".into());
+        assert!(cache.ingest_mirrored_jtm_into_sby("5", &jtm2, now).is_some());
+        assert!(cache.ingest("5", jtm2, now).is_some());
+
+        let mut jtm5 = sample();
+        jtm5.id = "jtm-bus-5".into();
+        jtm5.kor = Some("JTM5".into());
+        assert!(cache.ingest_mirrored_jtm_into_sby("5", &jtm5, now).is_some());
+        assert!(cache.ingest("5", jtm5, now).is_some());
+
+        let mut jtm3 = sample();
+        jtm3.id = "jtm-bus-3".into();
+        jtm3.kor = Some("JTM3".into());
+        assert!(cache.ingest_mirrored_jtm_into_sby("5", &jtm3, now).is_none());
+        assert!(cache.ingest("5", jtm3, now).is_some());
+
+        assert_eq!(cache.snapshot("5", now).len(), 5);
+        let sby = cache.snapshot("3501", now);
+        assert_eq!(sby.len(), 4);
+        let mirrored_1 = sby.iter().find(|b| b.id == "jtm-bus-1").unwrap();
+        assert_eq!(mirrored_1.pref, "3501");
+        assert_eq!(mirrored_1.next_halte.as_deref(), Some("jtm:0008018"));
+        assert_eq!(mirrored_1.prev_halte, None);
+
+        // Reassign jtm-bus-1 away from JTM1/2/5 -> removed from Surabaya, remains in JTM
+        let mut reassigned = sample();
+        reassigned.id = "jtm-bus-1".into();
+        reassigned.kor = Some("JTM3".into());
+        reassigned.dt_server = Some("2026-11-19 19:41:25".into());
+        assert!(cache.ingest_mirrored_jtm_into_sby("5", &reassigned, now + 10).is_none());
+        assert!(cache.ingest("5", reassigned, now + 10).is_some());
+        assert_eq!(cache.snapshot("3501", now + 10).len(), 3);
+        assert_eq!(cache.snapshot("5", now + 10).len(), 5);
+    }
+
+    #[test]
+    fn mirrors_banjarmasin_and_banjarbaru_into_da() {
+        let cache = LiveCache::default();
+        let now = 1_795_092_081;
+
+        let mut bjm = sample();
+        bjm.id = "bjm-1".into();
+        bjm.kor = Some("1".into());
+        bjm.dt_server = Some("2026-11-19 20:41:19".into());
+        bjm.new_shel_t = Some("0041001".into());
+        assert!(cache.ingest_mirrored_da_into_61("7", &bjm, now).is_some());
+
+        let mut bjb = sample();
+        bjb.id = "bjb-2".into();
+        bjb.kor = Some("K2".into());
+        bjb.dt_server = Some("2026-11-19 20:41:19".into());
+        bjb.new_shel_t = Some("0042002".into());
+        assert!(cache.ingest_mirrored_da_into_61("10", &bjb, now).is_some());
+
+        let da = cache.snapshot("61", now);
+        assert_eq!(da.len(), 2);
+        let m_bjm = da.iter().find(|b| b.id == "bjm-1").unwrap();
+        assert_eq!(m_bjm.corridor.as_deref(), Some("BJM-1"));
+        assert_eq!(m_bjm.next_halte.as_deref(), Some("bjm:0041001"));
+        let m_bjb = da.iter().find(|b| b.id == "bjb-2").unwrap();
+        assert_eq!(m_bjb.corridor.as_deref(), Some("BJB-K2"));
+        assert_eq!(m_bjb.next_halte.as_deref(), Some("bjb:0042002"));
     }
 }

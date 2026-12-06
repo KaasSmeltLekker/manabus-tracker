@@ -28,13 +28,14 @@ const PARKED_AFTER_S: i64 = 10 * 60;
 enum CitySource {
     Brt,
     TemanBus { bts_id: &'static str },
+    Bogor,
 }
 
 impl CitySource {
     fn source_name(self) -> &'static str {
         match self {
             CitySource::Brt => "brt",
-            CitySource::TemanBus { .. } => "temanbus",
+            CitySource::TemanBus { .. } | CitySource::Bogor => "temanbus",
         }
     }
 }
@@ -87,9 +88,9 @@ const CITIES: &[CityMeta] = &[
         pref: "3",
         name: "Jawa Tengah",
         operator: "Trans Jateng",
-        short_code: "JT",
+        short_code: "JTG",
         center: [-7.370373, 110.07534],
-        aliases: &["jateng", "jawa-tengah", "jt", "3"],
+        aliases: &["jateng", "jawa-tengah", "jt", "jtg", "3"],
         source: CitySource::Brt,
     },
     CityMeta {
@@ -97,9 +98,9 @@ const CITIES: &[CityMeta] = &[
         pref: "4",
         name: "Kota Batam",
         operator: "Trans Batam",
-        short_code: "BTM",
+        short_code: "BP",
         center: [1.088486, 104.031265],
-        aliases: &["batam", "btm", "4"],
+        aliases: &["batam", "btm", "bp", "4"],
         source: CitySource::Brt,
     },
     CityMeta {
@@ -117,9 +118,9 @@ const CITIES: &[CityMeta] = &[
         pref: "6",
         name: "Kota Tangerang",
         operator: "Trans Tangerang Tayo",
-        short_code: "TNG",
+        short_code: "TGR",
         center: [-6.180141, 106.633685],
-        aliases: &["tangerang", "tng", "tayo", "6"],
+        aliases: &["tangerang", "tng", "tgr", "tayo", "6"],
         source: CitySource::Brt,
     },
     CityMeta {
@@ -127,9 +128,9 @@ const CITIES: &[CityMeta] = &[
         pref: "70",
         name: "Kota Pekanbaru",
         operator: "Trans Metro Pekanbaru",
-        short_code: "PKU",
+        short_code: "BM",
         center: [0.500945, 101.448804],
-        aliases: &["pekanbaru", "pku", "70"],
+        aliases: &["pekanbaru", "pku", "bm", "70"],
         source: CitySource::Brt,
     },
     CityMeta {
@@ -137,7 +138,7 @@ const CITIES: &[CityMeta] = &[
         pref: "7",
         name: "Kota Banjarmasin",
         operator: "Trans Banjarmasin",
-        short_code: "BJM",
+        short_code: "DA",
         center: [-3.314916, 114.58788],
         aliases: &["banjarmasin", "bjm", "7"],
         source: CitySource::Brt,
@@ -147,9 +148,9 @@ const CITIES: &[CityMeta] = &[
         pref: "9",
         name: "Aceh",
         operator: "Trans Koetaradja",
-        short_code: "ACH",
+        short_code: "BL",
         center: [5.528812, 95.326565],
-        aliases: &["aceh", "koetaradja", "banda-aceh", "9"],
+        aliases: &["aceh", "koetaradja", "banda-aceh", "bl", "9"],
         source: CitySource::Brt,
     },
     CityMeta {
@@ -157,7 +158,7 @@ const CITIES: &[CityMeta] = &[
         pref: "10",
         name: "Kota Banjarbaru",
         operator: "Trans Banjarbaru",
-        short_code: "BJB",
+        short_code: "DA",
         center: [-3.445954, 114.785569],
         aliases: &["banjarbaru", "bjb", "10"],
         source: CitySource::Brt,
@@ -167,9 +168,9 @@ const CITIES: &[CityMeta] = &[
         pref: "11",
         name: "Kab. Donggala",
         operator: "Trans Donggala",
-        short_code: "DGL",
+        short_code: "DN/B",
         center: [-0.767792, 119.76567],
-        aliases: &["donggala", "dgl", "11"],
+        aliases: &["donggala", "dgl", "dn/b", "11"],
         source: CitySource::Brt,
     },
     CityMeta {
@@ -177,19 +178,19 @@ const CITIES: &[CityMeta] = &[
         pref: "12",
         name: "Kota Palu",
         operator: "Trans Palu",
-        short_code: "PLW",
+        short_code: "DN/A",
         center: [-0.814841, 119.875584],
-        aliases: &["palu", "plw", "12"],
+        aliases: &["palu", "plw", "dn/a", "12"],
         source: CitySource::Brt,
     },
     CityMeta {
         slug: "palembang",
         pref: "13",
         name: "Kota Palembang",
-        operator: "Feeder LRT Musi Emas Palembang",
-        short_code: "PLG",
+        operator: "Trans Musi & Feeder LRT",
+        short_code: "BG",
         center: [-2.964593, 104.742944],
-        aliases: &["palembang", "plg", "13"],
+        aliases: &["palembang", "plg", "bg", "13"],
         source: CitySource::Brt,
     },
     CityMeta {
@@ -237,9 +238,9 @@ const CITIES: &[CityMeta] = &[
         pref: "61",
         name: "Kota Banjarmasin",
         operator: "Trans Banjarbakula",
-        short_code: "BKL",
+        short_code: "DA",
         center: [-3.426123, 114.71136],
-        aliases: &["banjarbakula", "trans-banjarbakula", "bkl", "61"],
+        aliases: &["banjarbakula", "trans-banjarbakula", "bkl", "da", "kalsel", "61"],
         source: CitySource::TemanBus { bts_id: "27" },
     },
     CityMeta {
@@ -277,10 +278,20 @@ const CITIES: &[CityMeta] = &[
         pref: "100",
         name: "Kota Manado",
         operator: "Trans Manado",
-        short_code: "MDC",
+        short_code: "DB",
         center: [1.488675, 124.860216],
-        aliases: &["manado", "mdc", "100"],
+        aliases: &["manado", "mdc", "db", "100"],
         source: CitySource::TemanBus { bts_id: "59" },
+    },
+    CityMeta {
+        slug: "bogor",
+        pref: "68",
+        name: "Kota Bogor",
+        operator: "BisKita Trans Pakuan",
+        short_code: "BOO/F",
+        center: [-6.597147, 106.806039],
+        aliases: &["bogor", "biskita", "pakuan", "bgr", "boo", "boo/f", "68"],
+        source: CitySource::Bogor,
     },
 ];
 
@@ -511,6 +522,50 @@ async fn fetch_temanbus_stops(
             client.fetch_stops(&bts_owned, &pref_owned).await
         },
     )
+    .await
+    .map_err(|status| {
+        Box::new(public_json(
+            status,
+            json!({ "ok": false, "error": "upstream unavailable" }),
+            "no-store",
+            rate,
+        ))
+    })
+}
+
+async fn fetch_bogor_routes(state: Arc<AppState>, rate: RateDecision) -> Result<Value, Box<Response>> {
+    if state.bogor.is_none() {
+        return Err(Box::new(temanbus_unavailable(rate)));
+    }
+    cached_json_value(state, "raw:bg:routes".into(), move |st| async move {
+        let client = st
+            .bogor
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("bogor disabled"))?;
+        client.fetch_routes().await
+    })
+    .await
+    .map_err(|status| {
+        Box::new(public_json(
+            status,
+            json!({ "ok": false, "error": "upstream unavailable" }),
+            "no-store",
+            rate,
+        ))
+    })
+}
+
+async fn fetch_bogor_stops(state: Arc<AppState>, rate: RateDecision) -> Result<Value, Box<Response>> {
+    if state.bogor.is_none() {
+        return Err(Box::new(temanbus_unavailable(rate)));
+    }
+    cached_json_value(state, "raw:bg:stops".into(), move |st| async move {
+        let client = st
+            .bogor
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("bogor disabled"))?;
+        client.fetch_stops().await
+    })
     .await
     .map_err(|status| {
         Box::new(public_json(
@@ -789,6 +844,18 @@ async fn api_corridors(
                 .unwrap_or_default();
             group_temanbus_corridors(&rows, &bus_counts, query.as_deref())
         }
+        CitySource::Bogor => {
+            let payload = match fetch_bogor_routes(state.clone(), rate).await {
+                Ok(v) => v,
+                Err(resp) => return *resp,
+            };
+            let rows = payload
+                .get("data")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            group_temanbus_corridors(&rows, &bus_counts, query.as_deref())
+        }
         CitySource::Brt => {
             let pref = city.pref.to_string();
             let payload = match cached_json_value(
@@ -883,6 +950,12 @@ async fn api_stops(
     let payload = match city.source {
         CitySource::TemanBus { bts_id } => {
             match fetch_temanbus_stops(state.clone(), bts_id, city.pref, rate).await {
+                Ok(v) => v,
+                Err(resp) => return *resp,
+            }
+        }
+        CitySource::Bogor => {
+            match fetch_bogor_stops(state.clone(), rate).await {
                 Ok(v) => v,
                 Err(resp) => return *resp,
             }
@@ -985,6 +1058,9 @@ async fn api_buses(
     if matches!(city.source, CitySource::TemanBus { .. }) && state.temanbus.is_none() {
         return temanbus_unavailable(rate);
     }
+    if matches!(city.source, CitySource::Bogor) && state.bogor.is_none() {
+        return temanbus_unavailable(rate);
+    }
     let include_stale = q.include_stale.unwrap_or(true);
     let filter_corridor = q
         .corridor
@@ -1074,10 +1150,19 @@ async fn api_corridor_stops(
     };
     let target_norm = norm_code(code_trim);
 
-    if let CitySource::TemanBus { bts_id } = city.source {
-        let routes_payload = match fetch_temanbus_routes(state.clone(), bts_id, city.pref, rate).await {
-            Ok(v) => v,
-            Err(resp) => return *resp,
+    if matches!(city.source, CitySource::TemanBus { .. } | CitySource::Bogor) {
+        let routes_payload = match city.source {
+            CitySource::TemanBus { bts_id } => {
+                match fetch_temanbus_routes(state.clone(), bts_id, city.pref, rate).await {
+                    Ok(v) => v,
+                    Err(resp) => return *resp,
+                }
+            }
+            CitySource::Bogor => match fetch_bogor_routes(state.clone(), rate).await {
+                Ok(v) => v,
+                Err(resp) => return *resp,
+            },
+            CitySource::Brt => unreachable!(),
         };
         let route_rows = routes_payload
             .get("data")
@@ -1121,9 +1206,18 @@ async fn api_corridor_stops(
         let origin = corridor_str(leg_row, &["origin"]);
         let toward = corridor_str(leg_row, &["toward"]);
         let fleet_route_id = val_id(leg_row.get("id"));
-        let stops_payload = match fetch_temanbus_stops(state.clone(), bts_id, city.pref, rate).await {
-            Ok(v) => v,
-            Err(resp) => return *resp,
+        let stops_payload = match city.source {
+            CitySource::TemanBus { bts_id } => {
+                match fetch_temanbus_stops(state.clone(), bts_id, city.pref, rate).await {
+                    Ok(v) => v,
+                    Err(resp) => return *resp,
+                }
+            }
+            CitySource::Bogor => match fetch_bogor_stops(state.clone(), rate).await {
+                Ok(v) => v,
+                Err(resp) => return *resp,
+            },
+            CitySource::Brt => unreachable!(),
         };
         let stop_rows = stops_payload
             .get("data")
@@ -1376,6 +1470,7 @@ fn normalize_stop_json(row: &Value, pref: &str, order: Option<usize>) -> Option<
 fn merged_corridor_target(pref: &str, code: &str) -> Option<&'static str> {
     match (pref, norm_code(code).as_str()) {
         ("3501", "SBT") => Some("R1"),
+        ("3501", "JTML1") => Some("JTM1"),
         ("5", "JTML1") => Some("JTM1"),
         ("5", "JTML4") => Some("JTM4"),
         _ => None,
@@ -1566,6 +1661,7 @@ mod tests {
         };
         let sbt_out = normalize_bus_json(&sbt_bus, "3501");
         assert_eq!(sbt_out["corridor"], "R1");
+        assert_eq!(super::resolve_bus_corridor("JTML1", "3501"), "JTM1");
         assert_eq!(super::resolve_bus_corridor("JTML1", "5"), "JTM1");
         assert_eq!(super::resolve_bus_corridor("JTML4", "5"), "JTM4");
     }

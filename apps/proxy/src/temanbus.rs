@@ -1,7 +1,8 @@
 use crate::admin::norm_code;
 use crate::crypto::AesKey;
 use crate::socket_bridge::{
-    de_num, now_unix, operator_offset, room, LiveCache, RawBus, UpstreamHealth,
+    broadcast_bus, de_num, now_unix, operator_offset, prefix_corridor_code, prefix_stop_id,
+    LiveCache, RawBus, UpstreamHealth,
 };
 use anyhow::anyhow;
 use rust_socketio::{
@@ -343,7 +344,7 @@ impl TemanBusClient {
                 for row in rows {
                     if let Ok(parsed) = serde_json::from_value::<RawTemanBus>(row.clone()) {
                         if let Some(raw_bus) = parsed.into_raw_bus() {
-                            let _ = cache.ingest(pref, raw_bus, now);
+                            ingest_temanbus_live(None, cache, pref, raw_bus, now);
                         }
                     }
                 }
@@ -464,9 +465,7 @@ async fn connect_stream(
                     match serde_json::from_value::<RawTemanBus>(v) {
                         Ok(parsed) => {
                             if let Some(raw) = parsed.into_raw_bus() {
-                                if let Some(bus) = cache.ingest(pref, raw, now) {
-                                    let _ = io.to(room(pref)).emit("bus", &bus);
-                                }
+                                ingest_temanbus_live(Some(&io), &cache, pref, raw, now);
                             }
                         }
                         Err(e) => tracing::debug!(%pref, "unparseable temanbus event: {e}"),
@@ -477,6 +476,34 @@ async fn connect_stream(
         .connect()
         .await?;
     Ok(client)
+}
+
+pub(crate) fn ingest_temanbus_live(
+    io: Option<&SocketIo>,
+    cache: &LiveCache,
+    pref: &str,
+    mut raw: RawBus,
+    now: i64,
+) {
+    if pref == "64" {
+        let mut bg_raw = raw.clone();
+        bg_raw.new_shel_t = prefix_stop_id("tm", bg_raw.new_shel_t);
+        bg_raw.old_shel_t = prefix_stop_id("tm", bg_raw.old_shel_t);
+        if let Some(bg_bus) = cache.ingest("13", bg_raw, now) {
+            if let Some(io) = io {
+                broadcast_bus(io, &bg_bus);
+            }
+        }
+    } else if pref == "61" {
+        raw.kor = prefix_corridor_code("BKL", raw.kor);
+        raw.new_shel_t = prefix_stop_id("bkl", raw.new_shel_t);
+        raw.old_shel_t = prefix_stop_id("bkl", raw.old_shel_t);
+    }
+    if let Some(bus) = cache.ingest(pref, raw, now) {
+        if let Some(io) = io {
+            broadcast_bus(io, &bus);
+        }
+    }
 }
 
 pub(crate) fn bts_id_for_pref(pref: &str) -> Option<&'static str> {
@@ -771,5 +798,31 @@ mod tests {
         );
         assert_eq!(leg_b["data"].as_array().unwrap().len(), 1);
         assert_eq!(leg_b["data"][0]["sh_id"], "s2");
+    }
+
+    #[test]
+    fn mirrors_trans_musi_into_bg_and_prefixes_bkl_for_da() {
+        let cache = LiveCache::default();
+        let now = 1_796_000_000;
+        let tm_bus: RawTemanBus = serde_json::from_str(
+            r#"{"id":"tm-1","kor":"K2P","lat":-2.97,"lon":104.73,"ago":1,"new_shel_t":"0041234"}"#,
+        )
+        .unwrap();
+        ingest_temanbus_live(None, &cache, "64", tm_bus.into_raw_bus().unwrap(), now);
+        let bg = cache.snapshot("13", now);
+        assert_eq!(bg.len(), 1);
+        assert_eq!(bg[0].corridor.as_deref(), Some("K2P"));
+        assert_eq!(bg[0].next_halte.as_deref(), Some("tm:0041234"));
+        assert_eq!(cache.snapshot("64", now).len(), 1);
+
+        let bkl_bus: RawTemanBus = serde_json::from_str(
+            r#"{"id":"bkl-1","kor":"K2","lat":-3.42,"lon":114.71,"ago":1,"new_shel_t":"0049999"}"#,
+        )
+        .unwrap();
+        ingest_temanbus_live(None, &cache, "61", bkl_bus.into_raw_bus().unwrap(), now);
+        let da = cache.snapshot("61", now);
+        assert_eq!(da.len(), 1);
+        assert_eq!(da[0].corridor.as_deref(), Some("BKL-K2"));
+        assert_eq!(da[0].next_halte.as_deref(), Some("bkl:0049999"));
     }
 }

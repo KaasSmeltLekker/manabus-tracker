@@ -1,24 +1,19 @@
 import type { LatLng } from "./polylineUtils";
-import { type Direction, compactCode } from "./transitHelpers";
+import { type Direction, OPERATORS, compactCode } from "./transitHelpers";
 
 const FOLDER_PREF: Record<string, string> = {
-  surabaya: "3501",
-  sb: "3501",
-  "3501": "3501",
-  yogyakarta: "1",
-  yk: "1",
-  "1": "1",
-  bandung: "63",
-  bd: "63",
+  ...Object.fromEntries(
+    OPERATORS.flatMap((op) => [
+      [op.city, op.pref],
+      [op.shortCode.toLowerCase(), op.pref],
+      [op.pref, op.pref],
+    ]),
+  ),
   bdg: "63",
-  "63": "63",
-  jatim: "5",
-  jtm: "5",
-  "5": "5",
-  bali: "15",
   bl: "15",
   bal: "15",
-  "15": "15",
+  smg: "0",
+  soc: "60",
 };
 
 const rawFiles = import.meta.glob("./customRoutes/*/*.geojson", {

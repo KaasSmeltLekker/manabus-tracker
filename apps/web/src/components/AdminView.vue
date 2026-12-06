@@ -16,6 +16,7 @@ import {
   normalizeColor,
   useBusStore,
 } from "../stores/buses";
+import { OPERATORS } from "../stores/transitHelpers";
 import {
   decodePolyline,
   encodePolyline,
@@ -38,6 +39,7 @@ interface RawCorridorRow {
   jam_operasional?: string | null;
   color: string;
   pref?: string;
+  source_pref?: string;
   points_a?: string | null;
   points_b?: string | null;
   group?: string | null;
@@ -130,18 +132,15 @@ const checkingAuth = ref(true);
 const authError = ref("");
 const resetModalScope = ref<"all" | "routes" | "stops" | "buses" | null>(null);
 
-type AdminPref = "3501" | "1" | "63" | "5" | "15" | "0" | "60" | "59";
+type AdminPref = string;
 
-const ADMIN_CITIES: { pref: AdminPref; label: string; short: string; cls: string }[] = [
-  { pref: "3501", label: "Kota Surabaya", short: "SB", cls: "sb" },
-  { pref: "1", label: "Yogyakarta", short: "YK", cls: "yk" },
-  { pref: "63", label: "Bandung", short: "BD", cls: "bd" },
-  { pref: "5", label: "Jawa Timur", short: "JTM", cls: "jtm" },
-  { pref: "15", label: "Bali", short: "DK", cls: "bl" },
-  { pref: "0", label: "Semarang", short: "SM", cls: "smg" },
-  { pref: "60", label: "Solo", short: "SLO", cls: "soc" },
-  { pref: "59", label: "Banyumas", short: "BMS", cls: "bms" },
-];
+const ADMIN_CITIES = OPERATORS.map((op) => ({
+  pref: op.pref,
+  label: op.label,
+  short: op.shortCode,
+  accent: op.accent,
+  accentFg: op.accentFg,
+}));
 
 function adminCityLabel(pref: AdminPref): string {
   return ADMIN_CITIES.find((c) => c.pref === pref)?.label ?? "Kota Surabaya";
@@ -635,7 +634,7 @@ const routeEntries = computed<CorridorEntry[]>(() => {
   const out: CorridorEntry[] = [];
 
   for (const row of upstreamCorridors.value) {
-    const origCode = rawRowCode(row);
+    const origCode = normCode(row.source_kor ?? "") || rawRowCode(row);
     if (!origCode || isMergedCorridorCode(origCode, selectedPref.value) || seen.has(origCode)) {
       continue;
     }
@@ -673,6 +672,7 @@ const routeEntries = computed<CorridorEntry[]>(() => {
                 id: active.id,
                 kor: origCode,
                 source_kor: origCode,
+                source_pref: row.source_pref,
               },
               selectedPref.value,
             ),
@@ -2366,7 +2366,8 @@ onMounted(async () => {
             :key="c.pref"
             type="button"
             class="city-pill"
-            :class="{ active: selectedPref === c.pref, [c.cls]: selectedPref === c.pref }"
+            :class="{ active: selectedPref === c.pref }"
+            :style="selectedPref === c.pref ? { background: c.accent, color: c.accentFg } : undefined"
             @click="switchCity(c.pref)"
           >
             {{ c.label }} ({{ c.short }})
@@ -4188,38 +4189,6 @@ onMounted(async () => {
   border-radius: 9px;
   cursor: pointer;
   transition: background-color 140ms ease, color 140ms ease;
-}
-.city-pill.active.sb {
-  background: #715d80;
-  color: #ffffff;
-}
-.city-pill.active.yk {
-  background: #eab308;
-  color: #0f172a;
-}
-.city-pill.active.bd {
-  background: #1d4ed8;
-  color: #ffffff;
-}
-.city-pill.active.jtm {
-  background: #15803d;
-  color: #ffffff;
-}
-.city-pill.active.bl {
-  background: #c2410c;
-  color: #ffffff;
-}
-.city-pill.active.smg {
-  background: #b91c1c;
-  color: #ffffff;
-}
-.city-pill.active.soc {
-  background: #0f766e;
-  color: #ffffff;
-}
-.city-pill.active.bms {
-  background: #0284c7;
-  color: #ffffff;
 }
 .top-actions {
   display: flex;

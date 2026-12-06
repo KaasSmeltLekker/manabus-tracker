@@ -100,7 +100,13 @@ export function stopServingCorridors(
   for (const entry of candidates) {
     for (const extra of extraStopRoutes(entry, pref)) {
       if (!map.has(extra.code)) {
-        map.set(extra.code, { color: extra.color, trackable: false, city: extra.city });
+        const localColor = lookupCorridorValue(colorMap, extra.code);
+        const isLocal = Boolean(localColor);
+        map.set(extra.code, {
+          color: localColor ?? extra.color,
+          trackable: isLocal,
+          city: isLocal ? undefined : extra.city,
+        });
       }
     }
   }

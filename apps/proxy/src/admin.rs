@@ -1011,9 +1011,19 @@ fn value_string(val: &Value) -> String {
 }
 
 fn is_builtin_group(pref: &str, name: &str) -> bool {
-    pref == "5"
-        && (name.eq_ignore_ascii_case("Gerbangkertosusila")
-            || name.eq_ignore_ascii_case("Malang Raya"))
+    match pref {
+        "5" => {
+            name.eq_ignore_ascii_case("Gerbangkertosusila")
+                || name.eq_ignore_ascii_case("Malang Raya")
+        }
+        "13" => name.eq_ignore_ascii_case("Trans Musi") || name.eq_ignore_ascii_case("Feeder LRT"),
+        "61" => {
+            name.eq_ignore_ascii_case("Trans Banjarbakula")
+                || name.eq_ignore_ascii_case("Trans Banjarmasin")
+                || name.eq_ignore_ascii_case("Trans Banjarbaru")
+        }
+        _ => false,
+    }
 }
 
 fn corridor_row_code(row: &Value) -> String {
@@ -1103,12 +1113,17 @@ pub fn resolve_upstream_leg_endpoints_with_dir(
 ) -> (String, String, String, &'static str) {
     let upstream_kor = upstream_kor_for(data, pref, kor);
     let target_upstream = norm_code(&upstream_kor);
-    let raw_row = raw_corridors.iter().find(|row| {
-        ["kor", "kode", "corridor", "route_code"]
-            .iter()
-            .filter_map(|k| row.get(*k).and_then(Value::as_str))
-            .any(|v| norm_code(v) == target_upstream)
-    });
+    let raw_row = raw_corridors
+        .iter()
+        .find(|row| corridor_row_source_code(row) == target_upstream)
+        .or_else(|| {
+            raw_corridors.iter().find(|row| {
+                ["kor", "kode", "corridor", "route_code"]
+                    .iter()
+                    .filter_map(|k| row.get(*k).and_then(Value::as_str))
+                    .any(|v| norm_code(v) == target_upstream)
+            })
+        });
     let Some(row) = raw_row else {
         return (upstream_kor, req_origin.to_string(), req_toward.to_string(), "a");
     };
@@ -1249,8 +1264,12 @@ pub fn apply_corridor_overrides(payload: &mut Value, data: &AdminData, pref: &st
     };
     let removed: HashSet<String> = city.removed_corridors.iter().map(|c| norm_code(c)).collect();
     if !removed.is_empty() {
-        arr.retain(|row| !removed.contains(&corridor_row_code(row)));
+        arr.retain(|row| {
+            !removed.contains(&corridor_row_source_code(row))
+                && !removed.contains(&corridor_row_code(row))
+        });
     }
+    let orig_sources: Vec<String> = arr.iter().map(corridor_row_source_code).collect();
     let orig_codes: Vec<String> = arr.iter().map(corridor_row_code).collect();
     for custom in &city.added_corridors {
         let src_target = custom
@@ -1259,10 +1278,16 @@ pub fn apply_corridor_overrides(payload: &mut Value, data: &AdminData, pref: &st
             .map(norm_code)
             .filter(|s| !s.is_empty());
         let match_idx = if let Some(ref src) = src_target {
-            orig_codes.iter().position(|rc| rc == src)
+            orig_sources
+                .iter()
+                .position(|rc| rc == src)
+                .or_else(|| orig_codes.iter().position(|rc| rc == src))
         } else {
             let fallback = norm_code(&custom.kor);
-            orig_codes.iter().position(|rc| rc == &fallback)
+            orig_sources
+                .iter()
+                .position(|rc| rc == &fallback)
+                .or_else(|| orig_codes.iter().position(|rc| rc == &fallback))
         };
         if let Some(existing) = match_idx.and_then(|idx| arr.get_mut(idx)).and_then(Value::as_object_mut) {
             patch_corridor_object(existing, custom);

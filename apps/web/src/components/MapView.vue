@@ -85,11 +85,15 @@ function syncZoomState() {
 }
 
 function zoomIn() {
-  map?.zoomIn();
+  if (!map) return;
+  const next = Math.min(map.getMaxZoom(), map.getZoom() + 1);
+  map.flyTo(map.getCenter(), next, { duration: 0.25, easeLinearity: 0.5 });
 }
 
 function zoomOut() {
-  map?.zoomOut();
+  if (!map) return;
+  const next = Math.max(map.getMinZoom(), map.getZoom() - 1);
+  map.flyTo(map.getCenter(), next, { duration: 0.25, easeLinearity: 0.5 });
 }
 
 let map: L.Map | undefined;

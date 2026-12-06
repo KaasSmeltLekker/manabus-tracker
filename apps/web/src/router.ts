@@ -1,46 +1,61 @@
 import { ref } from "vue";
 import { BASE_PATH } from "./config";
-import { trackingCorridorKey } from "./stores/transitHelpers";
+import {
+  OPERATORS,
+  REGIONS,
+  type RegionId,
+  type TargetCityId,
+  trackingCorridorKey,
+} from "./stores/transitHelpers";
 
-export type CityId =
-  | "surabaya"
-  | "yogyakarta"
-  | "bandung"
-  | "jatim"
-  | "bali"
-  | "semarang"
-  | "solo"
-  | "banyumas";
+export type CityId = TargetCityId;
 
-export const CITY_PREF: Record<CityId, string> = {
-  surabaya: "3501",
-  yogyakarta: "1",
-  bandung: "63",
-  jatim: "5",
-  bali: "15",
-  semarang: "0",
-  solo: "60",
-  banyumas: "59",
-};
+export const CITY_PREF = Object.fromEntries(
+  OPERATORS.map((op) => [op.city, op.pref]),
+) as Record<CityId, string>;
 
 type PageRoute =
   | { name: "home" }
+  | { name: "region"; region: RegionId }
   | { name: "admin" }
   | { name: "city"; city: CityId }
   | { name: "all"; city: CityId }
   | { name: "corridor"; city: CityId; code: string };
 
+const REGION_ID_SET = new Set<string>(REGIONS.map((r) => r.id));
+
+function isRegionId(s: string): s is RegionId {
+  return REGION_ID_SET.has(s);
+}
+
+const REGION_SLUG_PATTERN = REGIONS.map((r) => r.id)
+  .sort((a, b) => b.length - a.length)
+  .map((slug) => slug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+  .join("|");
+const RE_REGION = new RegExp(`^/(${REGION_SLUG_PATTERN})/?$`, "i");
+
 function isCityId(s: string): s is CityId {
-  return (
-    s === "surabaya" ||
-    s === "yogyakarta" ||
-    s === "bandung" ||
-    s === "jatim" ||
-    s === "bali" ||
-    s === "semarang" ||
-    s === "solo" ||
-    s === "banyumas"
-  );
+  return Object.prototype.hasOwnProperty.call(CITY_PREF, s);
+}
+
+const LEGACY_CITY_SLUGS: Record<string, CityId> = {
+  "trans-musi": "palembang",
+  banjarmasin: "banjarbakula",
+  banjarbaru: "banjarbakula",
+};
+
+const CITY_SLUG_PATTERN = [...OPERATORS.map((op) => op.city), ...Object.keys(LEGACY_CITY_SLUGS)]
+  .sort((a, b) => b.length - a.length)
+  .map((slug) => slug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+  .join("|");
+const RE_CITY = new RegExp(`^/(${CITY_SLUG_PATTERN})/?$`, "i");
+const RE_CITY_ALL = new RegExp(`^/(${CITY_SLUG_PATTERN})/semua/?$`, "i");
+const RE_CITY_CORRIDOR = new RegExp(`^/(${CITY_SLUG_PATTERN})/rute/([^/]+)/?$`, "i");
+
+function resolveCitySlug(raw: string): CityId | null {
+  const key = raw.toLowerCase();
+  const mapped = LEGACY_CITY_SLUGS[key] ?? key;
+  return isCityId(mapped) ? mapped : null;
 }
 
 function normalizeCorridorParam(raw: string, city: CityId): string | null {
@@ -73,22 +88,27 @@ function parsePath(rawPathname: string): PageRoute {
   if (/^\/atmin\/?$/i.test(pathname)) {
     return { name: "admin" };
   }
-  const cityMatch = pathname.match(/^\/(surabaya|yogyakarta|bandung|jatim|bali|semarang|solo|banyumas)\/?$/i);
+  const regionMatch = pathname.match(RE_REGION);
+  if (regionMatch) {
+    const region = regionMatch[1].toLowerCase();
+    if (isRegionId(region)) return { name: "region", region };
+  }
+  const cityMatch = pathname.match(RE_CITY);
   if (cityMatch) {
-    const city = cityMatch[1].toLowerCase();
-    if (isCityId(city)) return { name: "city", city };
+    const city = resolveCitySlug(cityMatch[1]);
+    if (city) return { name: "city", city };
   }
 
-  const cityAllMatch = pathname.match(/^\/(surabaya|yogyakarta|bandung|jatim|bali|semarang|solo|banyumas)\/semua\/?$/i);
+  const cityAllMatch = pathname.match(RE_CITY_ALL);
   if (cityAllMatch) {
-    const city = cityAllMatch[1].toLowerCase();
-    if (isCityId(city)) return { name: "all", city };
+    const city = resolveCitySlug(cityAllMatch[1]);
+    if (city) return { name: "all", city };
   }
 
-  const cityCorridorMatch = pathname.match(/^\/(surabaya|yogyakarta|bandung|jatim|bali|semarang|solo|banyumas)\/rute\/([^/]+)\/?$/i);
+  const cityCorridorMatch = pathname.match(RE_CITY_CORRIDOR);
   if (cityCorridorMatch) {
-    const city = cityCorridorMatch[1].toLowerCase();
-    if (isCityId(city)) {
+    const city = resolveCitySlug(cityCorridorMatch[1]);
+    if (city) {
       const code = normalizeCorridorParam(cityCorridorMatch[2], city);
       if (code) return { name: "corridor", city, code };
     }
@@ -113,7 +133,7 @@ const crossCityReturns: { toPath: string; fromPath: string }[] = [];
 
 export function activeCity(): CityId {
   const r = currentRoute.value;
-  return r.name === "home" || r.name === "admin" ? "surabaya" : r.city;
+  return r.name === "home" || r.name === "region" || r.name === "admin" ? "surabaya" : r.city;
 }
 
 function navigate(path: string, options?: { replace?: boolean }) {
@@ -132,6 +152,11 @@ function navigate(path: string, options?: { replace?: boolean }) {
 export function goHome() {
   crossCityReturns.length = 0;
   navigate("/");
+}
+
+export function goRegion(region: RegionId) {
+  crossCityReturns.length = 0;
+  navigate(`/${region}`);
 }
 
 export function goAdmin() {
