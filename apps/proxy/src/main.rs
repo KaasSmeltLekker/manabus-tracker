@@ -7,28 +7,32 @@ mod socket_bridge;
 mod temanbus;
 
 use admin::{
-    apply_corridor_overrides, apply_leg_stop_overrides_full, apply_stop_overrides, extract_secret,
-    extract_username, norm_code, resolve_upstream_leg_endpoints_with_dir, verify_secret, AdminStore,
-    CityPopup, CustomBus, CustomCorridor, CustomStop, GistConfig, MenuLink,
+    apply_corridor_overrides, apply_leg_stop_overrides_full, apply_stop_overrides, norm_code,
+    resolve_upstream_leg_endpoints_with_dir, verify_secret, AdminStore, CityPopup, CustomBus,
+    CustomCorridor, CustomStop, GistConfig, MenuLink,
 };
 use axum::{
     body::Bytes,
     extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State},
-    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
 };
 use crypto::AesKey;
-use serde::Deserialize;
+use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header as JwtHeader, Validation};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use socketioxide::SocketIo;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex as StdMutex,
+};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, RwLock};
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
@@ -40,6 +44,119 @@ const MAX_CACHE_ENTRIES: usize = 512;
 const ADMIN_MAX_FAILS: u32 = 8;
 const ADMIN_RATE_WINDOW: Duration = Duration::from_secs(15 * 60);
 const ADMIN_LIMITER_MAX_KEYS: usize = 1024;
+const ADMIN_SESSION_COOKIE: &str = "manabus_admin";
+const ADMIN_SESSION_TTL_SECS: u64 = 8 * 3600;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AdminSessionClaims {
+    sub: String,
+    jti: String,
+    iat: usize,
+    exp: usize,
+}
+
+struct AdminSessionManager {
+    signing_key: Vec<u8>,
+    revoked: StdMutex<HashMap<String, usize>>,
+    counter: AtomicU64,
+}
+
+impl AdminSessionManager {
+    fn from_env() -> Self {
+        let signing_key = std::env::var("ADMIN_SESSION_SECRET")
+            .ok()
+            .map(|v| v.trim().as_bytes().to_vec())
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(Self::generate_ephemeral_key);
+        Self::with_key(signing_key)
+    }
+
+    fn with_key(signing_key: Vec<u8>) -> Self {
+        Self {
+            signing_key,
+            revoked: StdMutex::new(HashMap::new()),
+            counter: AtomicU64::new(1),
+        }
+    }
+
+    fn generate_ephemeral_key() -> Vec<u8> {
+        let mut buf = [0u8; 32];
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            use std::io::Read;
+            if f.read_exact(&mut buf).is_ok() {
+                return buf.to_vec();
+            }
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let mut fallback = nanos.to_le_bytes().to_vec();
+        fallback.extend_from_slice(&std::process::id().to_le_bytes());
+        fallback
+    }
+
+    fn now_unix_secs() -> usize {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as usize
+    }
+
+    fn issue(&self, username: &str) -> anyhow::Result<String> {
+        let now = Self::now_unix_secs();
+        let exp = now.saturating_add(ADMIN_SESSION_TTL_SECS as usize);
+        let seq = self.counter.fetch_add(1, Ordering::Relaxed);
+        let jti = format!("{now}-{seq}");
+        let claims = AdminSessionClaims {
+            sub: username.to_string(),
+            jti,
+            iat: now,
+            exp,
+        };
+        let token = encode(
+            &JwtHeader::new(Algorithm::HS256),
+            &claims,
+            &EncodingKey::from_secret(&self.signing_key),
+        )?;
+        Ok(token)
+    }
+
+    fn decode_claims(&self, token: &str) -> Option<AdminSessionClaims> {
+        let mut validation = Validation::new(Algorithm::HS256);
+        validation.leeway = 0;
+        decode::<AdminSessionClaims>(
+            token,
+            &DecodingKey::from_secret(&self.signing_key),
+            &validation,
+        )
+        .ok()
+        .map(|data| data.claims)
+    }
+
+    fn verify(&self, token: &str) -> Option<AdminSessionClaims> {
+        let claims = self.decode_claims(token)?;
+        let now = Self::now_unix_secs();
+        let mut guard = self.revoked.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, &mut exp| exp > now);
+        if guard.contains_key(&claims.jti) {
+            return None;
+        }
+        Some(claims)
+    }
+
+    fn revoke(&self, token: &str) {
+        let Some(claims) = self.decode_claims(token) else {
+            return;
+        };
+        let now = Self::now_unix_secs();
+        let mut guard = self.revoked.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, &mut exp| exp > now);
+        if claims.exp > now {
+            guard.insert(claims.jti, claims.exp);
+        }
+    }
+}
 
 #[derive(Clone)]
 struct CachedEntry {
@@ -110,6 +227,7 @@ pub(crate) struct AppState {
     response_cache: RwLock<HashMap<String, CachedEntry>>,
     in_flight: Mutex<HashSet<String>>,
     admin_limiter: AdminRateLimiter,
+    admin_sessions: AdminSessionManager,
     pub(crate) public_limiter: public_api::PublicRateLimiter,
     pub(crate) trust_proxy: bool,
 }
@@ -203,6 +321,14 @@ fn parse_cors_origins(raw: &str) -> Vec<HeaderValue> {
         .collect()
 }
 
+fn parse_explicit_cors_origins(raw: &str) -> Vec<HeaderValue> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "*")
+        .filter_map(|s| s.parse::<HeaderValue>().ok())
+        .collect()
+}
+
 fn build_cors_layer(raw: &str) -> CorsLayer {
     let trimmed = raw.trim();
     let layer = if trimmed == "*" {
@@ -217,6 +343,28 @@ fn build_cors_layer(raw: &str) -> CorsLayer {
         }
     };
     layer.allow_methods(Any).allow_headers(Any)
+}
+
+fn build_admin_cors_layer(raw: &str) -> CorsLayer {
+    let mut origins = parse_explicit_cors_origins(raw);
+    if origins.is_empty() {
+        tracing::warn!(
+            "ALLOW_ORIGIN is wildcard or empty; restricting admin CORS to explicit defaults"
+        );
+        origins = vec![
+            HeaderValue::from_static("http://localhost:5173"),
+            HeaderValue::from_static("https://manabus-tracker.pages.dev"),
+        ];
+    }
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(origins))
+        .allow_credentials(true)
+        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            HeaderName::from_static("x-requested-with"),
+        ])
 }
 
 async fn shutdown_signal() {
@@ -318,6 +466,7 @@ async fn main() -> anyhow::Result<()> {
         response_cache: RwLock::new(HashMap::new()),
         in_flight: Mutex::new(HashSet::new()),
         admin_limiter: AdminRateLimiter::new(),
+        admin_sessions: AdminSessionManager::from_env(),
         public_limiter: public_api::PublicRateLimiter::new(),
         trust_proxy: std::env::var("TRUST_PROXY")
             .ok()
@@ -326,6 +475,7 @@ async fn main() -> anyhow::Result<()> {
 
     let allow_origin = std::env::var("ALLOW_ORIGIN").unwrap_or_else(|_| "http://localhost:5173".into());
     let cors = build_cors_layer(&allow_origin);
+    let admin_cors = build_admin_cors_layer(&allow_origin);
     let public_cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods([Method::GET, Method::OPTIONS])
@@ -388,18 +538,13 @@ async fn main() -> anyhow::Result<()> {
         .layer(public_cors)
         .with_state(state.clone());
 
-    let internal_app = Router::new()
-        .route("/api/health", get(health))
-        .route("/api/status", get(get_status))
-        .route("/api/trans", get(get_trans))
-        .route("/api/corridors", get(get_corridors))
-        .route("/api/routes", get(get_routes))
-        .route("/api/route-corridor", get(get_route_corridor))
-        .route("/api/site-config", get(get_site_config))
+    let admin_app = Router::new()
         .route(
             "/api/admin/auth",
             post(admin_auth).layer(DefaultBodyLimit::max(64 * 1024)),
         )
+        .route("/api/admin/session", get(admin_session))
+        .route("/api/admin/logout", post(admin_logout))
         .route("/api/admin/state", get(admin_state))
         .route("/api/admin/menu-links", post(admin_set_menu_links))
         .route(
@@ -421,12 +566,25 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/admin/buses/:pref/:id", delete(admin_remove_bus))
         .route("/api/admin/reset/:pref", post(admin_reset_city))
         .layer(CompressionLayer::new())
+        .layer(admin_cors)
+        .with_state(state.clone());
+
+    let internal_app = Router::new()
+        .route("/api/health", get(health))
+        .route("/api/status", get(get_status))
+        .route("/api/trans", get(get_trans))
+        .route("/api/corridors", get(get_corridors))
+        .route("/api/routes", get(get_routes))
+        .route("/api/route-corridor", get(get_route_corridor))
+        .route("/api/site-config", get(get_site_config))
+        .layer(CompressionLayer::new())
         .layer(socket_layer)
         .layer(cors)
         .with_state(state);
 
     let app = Router::new()
         .merge(public_app)
+        .merge(admin_app)
         .fallback_service(internal_app);
 
     let bind_addr = std::env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".into());
@@ -1836,25 +1994,11 @@ pub(crate) fn client_ip_key(
     trust_proxy: bool,
 ) -> String {
     if trust_proxy {
-        if let Some(cf) = headers
-            .get("cf-connecting-ip")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return cf.to_string();
-        }
-        if let Some(xri) = headers
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return xri.to_string();
-        }
         if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
             if let Some(last) = xff.rsplit(',').next().map(str::trim).filter(|s| !s.is_empty()) {
-                return last.to_string();
+                if let Ok(ip) = last.parse::<IpAddr>() {
+                    return ip.to_string();
+                }
             }
         }
     }
@@ -1862,8 +2006,74 @@ pub(crate) fn client_ip_key(
         .unwrap_or_else(|| "unknown".into())
 }
 
+fn extract_session_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = auth.trim();
+        if let Some(token) = trimmed.strip_prefix("Bearer ") {
+            let tok = token.trim();
+            if !tok.is_empty() {
+                return Some(tok.to_string());
+            }
+        }
+    }
+    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+        for part in cookie_hdr.split(';') {
+            let mut kv = part.trim().splitn(2, '=');
+            let k = kv.next().map(str::trim).unwrap_or("");
+            let v = kv.next().map(str::trim).unwrap_or("");
+            if k == ADMIN_SESSION_COOKIE && !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_https_request(headers: &HeaderMap) -> bool {
+    if headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
+    {
+        return true;
+    }
+    headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("https://"))
+}
+
+fn build_session_cookie(token: &str, max_age: u64, secure: bool) -> HeaderValue {
+    let raw = if secure {
+        format!(
+            "{ADMIN_SESSION_COOKIE}={token}; Path=/api/admin; HttpOnly; SameSite=None; Secure; Max-Age={max_age}"
+        )
+    } else {
+        format!(
+            "{ADMIN_SESSION_COOKIE}={token}; Path=/api/admin; HttpOnly; SameSite=Lax; Max-Age={max_age}"
+        )
+    };
+    HeaderValue::from_str(&raw).unwrap_or_else(|_| {
+        HeaderValue::from_static("manabus_admin=; Path=/api/admin; HttpOnly; Max-Age=0")
+    })
+}
+
+fn has_csrf_header(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| !v.trim().is_empty())
+        || headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim_start().starts_with("Bearer "))
+}
+
 fn require_admin(state: &AppState, headers: &HeaderMap, peer: Option<IpAddr>) -> Option<Response> {
-    let client_key = client_ip_key(headers, peer, state.trust_proxy);
+    let client_key = format!("ip:{}", client_ip_key(headers, peer, state.trust_proxy));
     let now = Instant::now();
     if state.admin_limiter.is_blocked(&client_key, now) {
         return Some(no_store_json(
@@ -1871,35 +2081,25 @@ fn require_admin(state: &AppState, headers: &HeaderMap, peer: Option<IpAddr>) ->
             serde_json::json!({ "error": "terlalu banyak percobaan gagal, coba lagi nanti" }),
         ));
     }
-    let accounts = current_admin_accounts(state);
-    if accounts.is_empty() {
+    if !has_csrf_header(headers) {
         return Some(no_store_json(
-            StatusCode::SERVICE_UNAVAILABLE,
-            serde_json::json!({ "error": "admin secret not configured" }),
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "error": "unauthorized" }),
         ));
     }
-    let Some(provided_user) = extract_username(headers) else {
-        state.admin_limiter.record_failure(&client_key, now);
+    let Some(token) = extract_session_token(headers) else {
         return Some(no_store_json(
             StatusCode::UNAUTHORIZED,
             serde_json::json!({ "error": "unauthorized" }),
         ));
     };
-    let Some(provided_secret) = extract_secret(headers) else {
-        state.admin_limiter.record_failure(&client_key, now);
-        return Some(no_store_json(
-            StatusCode::UNAUTHORIZED,
-            serde_json::json!({ "error": "unauthorized" }),
-        ));
-    };
-    if !check_admin_accounts(&accounts, provided_user, provided_secret) {
+    if state.admin_sessions.verify(&token).is_none() {
         state.admin_limiter.record_failure(&client_key, now);
         return Some(no_store_json(
             StatusCode::UNAUTHORIZED,
             serde_json::json!({ "error": "unauthorized" }),
         ));
     }
-    state.admin_limiter.clear(&client_key);
     None
 }
 
@@ -1915,9 +2115,16 @@ async fn admin_auth(
     headers: HeaderMap,
     Json(payload): Json<AuthPayload>,
 ) -> Response {
-    let client_key = client_ip_key(&headers, Some(addr.ip()), state.trust_proxy);
+    let ip_key = format!("ip:{}", client_ip_key(&headers, Some(addr.ip()), state.trust_proxy));
+    let username = payload.username.trim();
+    let user_norm = username.to_ascii_lowercase();
+    let user_key = (!user_norm.is_empty()).then(|| format!("user:{user_norm}"));
     let now = Instant::now();
-    if state.admin_limiter.is_blocked(&client_key, now) {
+    if state.admin_limiter.is_blocked(&ip_key, now)
+        || user_key
+            .as_deref()
+            .is_some_and(|uk| state.admin_limiter.is_blocked(uk, now))
+    {
         return no_store_json(
             StatusCode::TOO_MANY_REQUESTS,
             serde_json::json!({ "error": "terlalu banyak percobaan gagal, coba lagi nanti" }),
@@ -1930,16 +2137,84 @@ async fn admin_auth(
             serde_json::json!({ "error": "admin secret not configured" }),
         );
     }
-    if check_admin_accounts(&accounts, payload.username.trim(), payload.secret.trim()) {
-        state.admin_limiter.clear(&client_key);
-        no_store_json(StatusCode::OK, serde_json::json!({ "ok": true }))
+    if check_admin_accounts(&accounts, username, payload.secret.trim()) {
+        state.admin_limiter.clear(&ip_key);
+        if let Some(ref uk) = user_key {
+            state.admin_limiter.clear(uk);
+        }
+        let Ok(token) = state.admin_sessions.issue(username) else {
+            return no_store_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": "failed to issue session" }),
+            );
+        };
+        let cookie = build_session_cookie(&token, ADMIN_SESSION_TTL_SECS, is_https_request(&headers));
+        let mut resp = no_store_json(
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": true,
+                "username": username,
+                "token": token,
+                "expires_in": ADMIN_SESSION_TTL_SECS,
+            }),
+        );
+        resp.headers_mut().append(header::SET_COOKIE, cookie);
+        resp
     } else {
-        state.admin_limiter.record_failure(&client_key, now);
+        state.admin_limiter.record_failure(&ip_key, now);
+        if let Some(ref uk) = user_key {
+            state.admin_limiter.record_failure(uk, now);
+        }
         no_store_json(
             StatusCode::UNAUTHORIZED,
             serde_json::json!({ "error": "username atau password salah" }),
         )
     }
+}
+
+async fn admin_session(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !has_csrf_header(&headers) {
+        return no_store_json(
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "error": "unauthorized" }),
+        );
+    }
+    let Some(token) = extract_session_token(&headers) else {
+        return no_store_json(
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "error": "unauthorized" }),
+        );
+    };
+    let Some(claims) = state.admin_sessions.verify(&token) else {
+        return no_store_json(
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "error": "unauthorized" }),
+        );
+    };
+    no_store_json(
+        StatusCode::OK,
+        serde_json::json!({
+            "ok": true,
+            "username": claims.sub,
+            "token": token,
+        }),
+    )
+}
+
+async fn admin_logout(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(token) = extract_session_token(&headers) {
+        state.admin_sessions.revoke(&token);
+    }
+    let cookie = build_session_cookie("", 0, is_https_request(&headers));
+    let mut resp = no_store_json(StatusCode::OK, serde_json::json!({ "ok": true }));
+    resp.headers_mut().append(header::SET_COOKIE, cookie);
+    resp
 }
 
 async fn admin_state(
@@ -2552,12 +2827,14 @@ async fn admin_reset_city(
 #[cfg(test)]
 mod tests {
     use super::{
-        cache_insert, client_ip_key, is_fresh, is_stale, merge_bg_corridors_and_stops,
-        merge_da_corridors_and_stops, merge_jateng_corridors, merge_jateng_stops,
-        merge_sby_jtm_corridors, merge_sby_jtm_stops, parse_admin_accounts_from_map,
-        parse_cors_origins, parse_env_file, resolve_pref, rewrite_leg_stops_tagged,
+        cache_insert, client_ip_key, extract_session_token, is_fresh, is_stale,
+        merge_bg_corridors_and_stops, merge_da_corridors_and_stops, merge_jateng_corridors,
+        merge_jateng_stops, merge_sby_jtm_corridors, merge_sby_jtm_stops,
+        parse_admin_accounts_from_map, parse_cors_origins, parse_env_file,
+        parse_explicit_cors_origins, resolve_pref, rewrite_leg_stops_tagged,
         rewrite_mirrored_jateng_leg_stops, rewrite_mirrored_jtm_leg_stops, AdminRateLimiter,
-        CachedEntry, ADMIN_MAX_FAILS, CACHE_FRESH_TTL, CACHE_STALE_TTL, MAX_CACHE_ENTRIES,
+        AdminSessionManager, CachedEntry, ADMIN_MAX_FAILS, CACHE_FRESH_TTL, CACHE_STALE_TTL,
+        MAX_CACHE_ENTRIES,
     };
     use axum::body::Bytes;
     use axum::http::{HeaderMap, HeaderValue};
@@ -2681,12 +2958,39 @@ mod tests {
             "x-forwarded-for",
             HeaderValue::from_static("1.2.3.4, 203.0.113.5"),
         );
+        headers.insert("x-real-ip", HeaderValue::from_static("203.0.113.8"));
+        headers.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.12"));
         assert_eq!(client_ip_key(&headers, peer, false), "198.51.100.9");
         assert_eq!(client_ip_key(&headers, peer, true), "203.0.113.5");
-        headers.insert("x-real-ip", HeaderValue::from_static("203.0.113.8"));
-        assert_eq!(client_ip_key(&headers, peer, true), "203.0.113.8");
-        headers.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.12"));
-        assert_eq!(client_ip_key(&headers, peer, true), "203.0.113.12");
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("not-an-ip"),
+        );
+        assert_eq!(client_ip_key(&headers, peer, true), "198.51.100.9");
+    }
+
+    #[test]
+    fn admin_cors_filters_wildcards_and_sessions_verify_and_revoke() {
+        let origins = parse_explicit_cors_origins("*, https://manabus-tracker.pages.dev , * , http://localhost:5173");
+        assert_eq!(origins.len(), 2);
+        assert_eq!(origins[0], "https://manabus-tracker.pages.dev");
+        assert_eq!(origins[1], "http://localhost:5173");
+        assert!(parse_explicit_cors_origins("*").is_empty());
+
+        let mgr = AdminSessionManager::with_key(b"test-signing-key-32-bytes-long!!".to_vec());
+        let tok = mgr.issue("keju").unwrap();
+        let claims = mgr.verify(&tok).expect("valid token");
+        assert_eq!(claims.sub, "keju");
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            axum::http::header::COOKIE,
+            HeaderValue::from_str(&format!("manabus_admin={tok}")).unwrap(),
+        );
+        assert_eq!(extract_session_token(&hdrs).as_deref(), Some(tok.as_str()));
+
+        mgr.revoke(&tok);
+        assert!(mgr.verify(&tok).is_none());
     }
 
     #[test]

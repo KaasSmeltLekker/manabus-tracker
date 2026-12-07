@@ -22,19 +22,24 @@ const menuOpen = ref(false);
 const menuRoot = ref<HTMLElement | null>(null);
 const secretTaps: number[] = [];
 
+function isSafeMenuUrl(url: string): boolean {
+  if (!url || /\s/.test(url)) return false;
+  return /^https:\/\/\S+$/i.test(url) || /^\/(?![/\\])/.test(url);
+}
+
 const visibleMenuLinks = computed(() =>
   menuLinks.value
     .filter((item) => {
       const label = item.label.trim();
       const url = item.url.trim();
-      return Boolean(item.enabled && label && /^(https?:\/\/|\/)/i.test(url));
+      return Boolean(item.enabled && label && isSafeMenuUrl(url));
     })
     .map((item) => {
       const url = item.url.trim();
       return {
         label: item.label.trim(),
         url,
-        external: /^https?:\/\//i.test(url),
+        external: /^https:\/\//i.test(url),
       };
     }),
 );

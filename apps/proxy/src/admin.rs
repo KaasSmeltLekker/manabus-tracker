@@ -1,4 +1,3 @@
-use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -873,10 +872,10 @@ impl AdminStore {
                     anyhow::bail!("Label dan link wajib diisi untuk tombol yang aktif");
                 }
                 if !is_safe_redirect_url(&item.url) {
-                    anyhow::bail!("Link harus diawali https://, http://, atau /");
+                    anyhow::bail!("Link harus diawali https:// atau path internal /");
                 }
             } else if !item.url.is_empty() && !is_safe_redirect_url(&item.url) {
-                anyhow::bail!("Link harus diawali https://, http://, atau /");
+                anyhow::bail!("Link harus diawali https:// atau path internal /");
             }
             out.push(item);
         }
@@ -905,7 +904,7 @@ impl AdminStore {
         popup.image_url = popup.image_url.trim().to_string();
         if !popup.image_url.is_empty() {
             if !is_safe_image_url(&popup.image_url) {
-                anyhow::bail!("Gambar harus berupa URL http(s)://, path /, atau berkas gambar yang diunggah");
+                anyhow::bail!("Gambar harus berupa URL https://, path /, atau berkas gambar yang diunggah");
             }
             if popup.image_url.len() > 3_000_000 {
                 anyhow::bail!("Ukuran gambar terlalu besar (maksimal 2 MB)");
@@ -929,17 +928,34 @@ impl AdminStore {
     }
 }
 
+fn is_safe_internal_path(trimmed: &str) -> bool {
+    trimmed.starts_with('/') && !trimmed.starts_with("//") && !trimmed.starts_with("/\\")
+}
+
+fn is_safe_https_url(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("https://") && trimmed.len() > "https://".len()
+}
+
 fn is_safe_redirect_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with('/')
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    is_safe_https_url(trimmed) || is_safe_internal_path(trimmed)
 }
 
 fn is_safe_image_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    lower.starts_with("https://")
-        || lower.starts_with("http://")
-        || lower.starts_with('/')
-        || lower.starts_with("data:image/")
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("data:image/") {
+        return true;
+    }
+    !trimmed.chars().any(|c| c.is_whitespace())
+        && (is_safe_https_url(trimmed) || is_safe_internal_path(trimmed))
 }
 
 pub fn norm_code(s: &str) -> String {
@@ -977,29 +993,6 @@ pub fn verify_secret(expected: &Option<String>, provided: &str) -> bool {
         diff |= x ^ y;
     }
     diff == 0
-}
-
-pub fn extract_username(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get("x-admin-username")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
-pub fn extract_secret(headers: &HeaderMap) -> Option<&str> {
-    if let Some(val) = headers.get("x-admin-secret").and_then(|v| v.to_str().ok()) {
-        return Some(val.trim());
-    }
-    if let Some(auth) = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(token) = auth.strip_prefix("Bearer ") {
-            return Some(token.trim());
-        }
-    }
-    None
 }
 
 fn value_string(val: &Value) -> String {
@@ -2182,14 +2175,25 @@ mod tests {
         let store = AdminStore::load(path.clone()).await;
 
         assert!(store.menu_links().await.is_empty());
-        assert!(store
-            .set_menu_links(vec![MenuLink {
-                enabled: true,
-                label: "XSS".into(),
-                url: "javascript:alert(1)".into(),
-            }])
-            .await
-            .is_err());
+        for bad_url in [
+            "javascript:alert(1)",
+            "http://example.com/insecure",
+            "//evil.com/phish",
+            "/\\evil.com",
+            "https://",
+        ] {
+            assert!(
+                store
+                    .set_menu_links(vec![MenuLink {
+                        enabled: true,
+                        label: "Bad".into(),
+                        url: bad_url.into(),
+                    }])
+                    .await
+                    .is_err(),
+                "expected {bad_url} to be rejected"
+            );
+        }
 
         let saved = store
             .set_menu_links(vec![

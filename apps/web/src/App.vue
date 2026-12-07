@@ -60,13 +60,18 @@ const activeCityPopup = computed(() => {
 type PopupTextSegment = { text: string; href?: string };
 
 const POPUP_LINK_RE =
-  /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>"']+|www\.[^\s<>"']+)/gi;
+  /\[([^\]]+)\]\((https:\/\/[^\s)]+)\)|(https:\/\/[^\s<>"']+|www\.[^\s<>"']+)/gi;
 
 function toSafeHttpHref(raw: string): string | null {
-  const candidate = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+  const candidate = /^https:\/\//i.test(raw)
+    ? raw
+    : /^www\./i.test(raw)
+      ? `https://${raw}`
+      : null;
+  if (!candidate) return null;
   try {
     const parsed = new URL(candidate);
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+    if (parsed.protocol === "https:") {
       return parsed.href;
     }
   } catch {
