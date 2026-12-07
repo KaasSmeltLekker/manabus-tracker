@@ -285,7 +285,7 @@ export const OPERATORS: Operator[] = [
     city: "semarang",
     shortCode: "SM",
     label: "Semarang",
-    name: "Trans Semarang",
+    name: "Trans Semarang & Trans Jateng Semarang Raya",
     center: [-7.0051, 110.4381],
     source: "brt",
     region: "jawa-bali",
@@ -299,7 +299,7 @@ export const OPERATORS: Operator[] = [
     city: "solo",
     shortCode: "SLO",
     label: "Solo",
-    name: "Batik Solo Trans",
+    name: "Batik Solo Trans & Trans Jateng Solo Raya",
     center: [-7.562046, 110.812096],
     source: "temanbus",
     region: "jawa-bali",
@@ -313,7 +313,7 @@ export const OPERATORS: Operator[] = [
     city: "banyumas",
     shortCode: "BMS",
     label: "Banyumas",
-    name: "Trans Banyumas",
+    name: "Trans Banyumas & Trans Jateng",
     center: [-7.428331, 109.236722],
     source: "temanbus",
     region: "jawa-bali",
@@ -697,8 +697,11 @@ export function isMergedCorridorCode(code: string, pref = "3501"): boolean {
 }
 
 const DEFAULT_CITY_GROUPS: Record<string, string[]> = {
+  "0": ["Trans Semarang", "Trans Jateng Semarang Raya"],
   "5": ["Gerbangkertosusila", "Malang Raya"],
   "13": ["Trans Musi", "Feeder LRT"],
+  "59": ["Trans Banyumas", "Trans Jateng"],
+  "60": ["Batik Solo Trans", "Trans Jateng Solo Raya"],
   "61": ["Trans Banjarbakula", "Trans Banjarmasin", "Trans Banjarbaru"],
 };
 
@@ -711,6 +714,12 @@ export function defaultCorridorGroup(
   pref: string,
 ): string {
   const raw = (c.source_kor?.trim() || corridorCode(c as Corridor)).toUpperCase();
+  if (pref === "0") {
+    if (c.source_pref === "3" || raw === "K1" || raw === "K2" || raw === "K3") {
+      return "Trans Jateng Semarang Raya";
+    }
+    return "Trans Semarang";
+  }
   if (pref === "5") {
     if (raw.startsWith("JTM")) return "Gerbangkertosusila";
     if (raw.startsWith("MLG")) return "Malang Raya";
@@ -719,6 +728,18 @@ export function defaultCorridorGroup(
   if (pref === "13") {
     if (c.source_pref === "64" || raw.endsWith("P")) return "Trans Musi";
     return "Feeder LRT";
+  }
+  if (pref === "59") {
+    if (c.source_pref === "3" || raw === "B1") {
+      return "Trans Jateng";
+    }
+    return "Trans Banyumas";
+  }
+  if (pref === "60") {
+    if (c.source_pref === "3" || raw === "S1" || raw === "S2") {
+      return "Trans Jateng Solo Raya";
+    }
+    return "Batik Solo Trans";
   }
   if (pref === "61") {
     if (raw.startsWith("BKL-") || c.source_pref === "61") return "Trans Banjarbakula";
@@ -730,10 +751,59 @@ export function defaultCorridorGroup(
 }
 
 export function resolveCorridorGroup(c: Corridor, pref: string): string {
-  if (typeof c.group === "string") {
+  if (typeof c.group === "string" && c.group.trim()) {
     return c.group.trim();
   }
   return defaultCorridorGroup(c, pref);
+}
+
+export interface CombinedTrackingConfig {
+  sourcePref: string;
+  stopPrefix: string;
+  label: string;
+  fallbackCodes: readonly string[];
+}
+
+export const COMBINED_TRACKING_BY_PREF: Record<string, CombinedTrackingConfig> = {
+  "3501": {
+    sourcePref: "5",
+    stopPrefix: "jtm:",
+    label: "Sembunyikan Trans Jatim",
+    fallbackCodes: ["JTM1", "JTML1", "JTM2", "JTM5"],
+  },
+  "0": {
+    sourcePref: "3",
+    stopPrefix: "jtg:",
+    label: "Sembunyikan Trans Jateng",
+    fallbackCodes: ["K1", "K2", "K3"],
+  },
+  "60": {
+    sourcePref: "3",
+    stopPrefix: "jtg:",
+    label: "Sembunyikan Trans Jateng",
+    fallbackCodes: ["S1", "S2"],
+  },
+  "59": {
+    sourcePref: "3",
+    stopPrefix: "jtg:",
+    label: "Sembunyikan Trans Jateng",
+    fallbackCodes: ["B1"],
+  },
+};
+
+export function combinedTrackingForPref(pref: string): CombinedTrackingConfig | null {
+  return COMBINED_TRACKING_BY_PREF[pref] ?? null;
+}
+
+export function isCombinedCorridor(
+  c: Pick<Corridor, "kor" | "kode" | "corridor" | "route_code" | "id" | "source_kor" | "source_pref">,
+  pref: string,
+): boolean {
+  const cfg = COMBINED_TRACKING_BY_PREF[pref];
+  if (!cfg) return false;
+  if (c.source_pref === cfg.sourcePref) return true;
+  const key = corridorKey(c as Corridor);
+  return cfg.fallbackCodes.includes(key);
 }
 
 export function mergeGroupNames(base: string[], extra: string[]): string[] {

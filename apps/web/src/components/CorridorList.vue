@@ -18,6 +18,7 @@ import {
   lookupCorridorValue,
   mergeGroupNames,
   normalizeColor,
+  resolveCorridorAlias,
   resolveCorridorGroup,
   useBusStore,
   type BusStop,
@@ -44,6 +45,9 @@ const {
   busCountsByCorridor,
   stopCountsByCorridor,
   corridorColors,
+  combinedTrackingConfig,
+  hideCombinedForCurrentCity,
+  hiddenCombinedCorridorKeys,
 } = storeToRefs(store);
 
 const query = ref("");
@@ -140,8 +144,14 @@ const corridorGroups = computed(() => {
 
 const matchedStops = computed(() => {
   if (!normalizeSearchText(query.value)) return [];
+  const cfg = combinedTrackingConfig.value;
+  const hideCombined = hideCombinedForCurrentCity.value;
   const results: BusStop[] = [];
   for (const s of stops.value) {
+    if (hideCombined) {
+      if (cfg && s.sh_id.startsWith(cfg.stopPrefix)) continue;
+      if (stopBadgesFor(s).length === 0) continue;
+    }
     if (matchesSearchQuery(query.value, [s.sh_name, ...s.corridors])) {
       results.push(s);
       if (results.length >= 20) break;
@@ -173,21 +183,30 @@ function swatchColor(c: Corridor): string {
 }
 
 function stopBadgesFor(stop: BusStop): { code: string; color: string; city?: CityId }[] {
+  const hidden = hiddenCombinedCorridorKeys.value;
   const map = new Map<string, { color: string; city?: CityId }>();
   for (let i = 0; i < stop.corridors.length; i++) {
     const code = stop.corridors[i].trim().toUpperCase();
-    if (!code || isMergedCorridorCode(code, pref.value) || map.has(code)) continue;
+    if (!code || isMergedCorridorCode(code, pref.value)) continue;
+    const canonical = resolveCorridorAlias(corridors.value, code) || code;
+    if (hidden.has(code) || hidden.has(canonical) || map.has(canonical)) continue;
     const color =
+      lookupCorridorValue(corridorColors.value, canonical) ??
       lookupCorridorValue(corridorColors.value, code) ??
       stop.corridorColors[i] ??
       "#64748b";
-    map.set(code, { color });
+    map.set(canonical, { color });
   }
   for (const extra of extraStopRoutes(stop, pref.value)) {
-    if (!map.has(extra.code)) {
-      const isLocal = Boolean(findCorridorByCode(corridors.value, extra.code));
-      map.set(extra.code, {
-        color: lookupCorridorValue(corridorColors.value, extra.code) ?? extra.color,
+    const extraKey = resolveCorridorAlias(corridors.value, extra.code) || extra.code;
+    if (hidden.has(extra.code) || hidden.has(extraKey)) continue;
+    if (!map.has(extraKey)) {
+      const isLocal = Boolean(findCorridorByCode(corridors.value, extraKey));
+      map.set(extraKey, {
+        color:
+          lookupCorridorValue(corridorColors.value, extraKey) ??
+          lookupCorridorValue(corridorColors.value, extra.code) ??
+          extra.color,
         city: isLocal ? undefined : extra.city,
       });
     }

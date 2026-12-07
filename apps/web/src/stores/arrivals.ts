@@ -72,6 +72,8 @@ export function stopServingCorridors(
   allStops: BusStop[],
   colorMap: Record<string, string>,
   pref = "3501",
+  corridors: Corridor[] = [],
+  hiddenKeys?: Set<string>,
 ): StopRouteBadge[] {
   const coordKey = `${stop.lat.toFixed(6)},${stop.lng.toFixed(6)}`;
   const candidates: BusStop[] = [stop];
@@ -87,22 +89,30 @@ export function stopServingCorridors(
     for (let i = 0; i < entry.corridors.length; i++) {
       const code = entry.corridors[i].trim().toUpperCase();
       if (!code || isMergedCorridorCode(code, pref)) continue;
-      if (!map.has(code)) {
+      const canonical = corridors.length ? resolveCorridorAlias(corridors, code) || code : code;
+      if (hiddenKeys?.has(code) || hiddenKeys?.has(canonical)) continue;
+      if (!map.has(canonical)) {
         const color =
+          lookupCorridorValue(colorMap, canonical) ??
           lookupCorridorValue(colorMap, code) ??
           entry.corridorColors[i] ??
           "#64748b";
-        map.set(code, { color, trackable: true });
+        map.set(canonical, { color, trackable: true });
       }
     }
   }
 
   for (const entry of candidates) {
     for (const extra of extraStopRoutes(entry, pref)) {
-      if (!map.has(extra.code)) {
-        const localColor = lookupCorridorValue(colorMap, extra.code);
+      const extraKey = corridors.length
+        ? resolveCorridorAlias(corridors, extra.code) || extra.code
+        : extra.code;
+      if (hiddenKeys?.has(extra.code) || hiddenKeys?.has(extraKey)) continue;
+      if (!map.has(extraKey)) {
+        const localColor =
+          lookupCorridorValue(colorMap, extraKey) ?? lookupCorridorValue(colorMap, extra.code);
         const isLocal = Boolean(localColor);
-        map.set(extra.code, {
+        map.set(extraKey, {
           color: localColor ?? extra.color,
           trackable: isLocal,
           city: isLocal ? undefined : extra.city,
@@ -198,7 +208,7 @@ export function computeStopArrivals(
     }
   }
 
-  const badges = stopServingCorridors(stop, allStops, colorMap, pref).filter(
+  const badges = stopServingCorridors(stop, allStops, colorMap, pref, corridors).filter(
     (b) => b.trackable,
   );
   const bestByBus = new Map<string, StopArrival>();

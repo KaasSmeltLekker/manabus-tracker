@@ -2,14 +2,22 @@
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { storeToRefs } from "pinia";
 import { assetUrl } from "../config";
-import { currentRoute, goAdmin, goHome } from "../router";
-import { useBusStore } from "../stores/buses";
+import { currentRoute, goAdmin, goCity, goHome } from "../router";
+import { findCorridorByCode, isCombinedCorridor, useBusStore } from "../stores/buses";
 import { theme, toggleTheme } from "../theme";
 
 const logoUrl = assetUrl("logo.png");
 
 const store = useBusStore();
-const { operator, menuLinks } = storeToRefs(store);
+const {
+  operator,
+  menuLinks,
+  combinedTrackingConfig,
+  hideCombinedForCurrentCity,
+  selectedCorridor,
+  corridors,
+  hiddenCombinedCorridorKeys,
+} = storeToRefs(store);
 const menuOpen = ref(false);
 const menuRoot = ref<HTMLElement | null>(null);
 const secretTaps: number[] = [];
@@ -56,6 +64,20 @@ function navigateAndClose(action: () => void) {
 function onToggleTheme() {
   toggleTheme();
   menuOpen.value = false;
+}
+
+function onToggleHideCombined() {
+  store.toggleHideCombined();
+  menuOpen.value = false;
+  if (!hideCombinedForCurrentCity.value || currentRoute.value.name !== "corridor") return;
+  const code = (selectedCorridor.value ?? currentRoute.value.code).trim().toUpperCase();
+  const found = findCorridorByCode(corridors.value, code);
+  if (
+    hiddenCombinedCorridorKeys.value.has(code) ||
+    (found && isCombinedCorridor(found, store.pref))
+  ) {
+    goCity(operator.value.city);
+  }
 }
 
 function onDocClick(ev: MouseEvent) {
@@ -156,6 +178,23 @@ onBeforeUnmount(() => {
           {{ link.label }}
         </a>
         <div class="menu-divider" role="separator"></div>
+        <button
+          v-if="combinedTrackingConfig"
+          type="button"
+          class="menu-item menu-item-row"
+          role="menuitemcheckbox"
+          :aria-checked="hideCombinedForCurrentCity"
+          @click="onToggleHideCombined()"
+        >
+          <span>{{ combinedTrackingConfig.label }}</span>
+          <span
+            class="theme-switch"
+            :class="{ on: hideCombinedForCurrentCity }"
+            aria-hidden="true"
+          >
+            <span class="theme-thumb"></span>
+          </span>
+        </button>
         <button
           type="button"
           class="menu-item menu-item-row"
@@ -328,6 +367,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  white-space: nowrap;
 }
 .theme-switch {
   width: 34px;

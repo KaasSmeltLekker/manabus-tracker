@@ -320,6 +320,29 @@ impl LiveCache {
         }
     }
 
+    /// Mirrors pref "3" (Trans Jateng) buses into Semarang ("0"), Solo ("60"), and Banyumas ("59").
+    pub(crate) fn ingest_mirrored_jateng(
+        &self,
+        pref: &str,
+        raw: &RawBus,
+        now: i64,
+    ) -> Option<Bus> {
+        if pref != "3" {
+            return None;
+        }
+        let target = raw.kor.as_deref().and_then(jateng_mirrored_target_pref);
+        for p in ["0", "60", "59"] {
+            if Some(p) != target {
+                self.remove_bus_if_present(p, &raw.id);
+            }
+        }
+        let target_pref = target?;
+        let mut mirrored = raw.clone();
+        mirrored.new_shel_t = prefix_stop_id("jtg", mirrored.new_shel_t);
+        mirrored.old_shel_t = prefix_stop_id("jtg", mirrored.old_shel_t);
+        self.ingest(target_pref, mirrored, now)
+    }
+
     /// Mirrors pref "7" (Trans Banjarmasin) and "10" (Trans Banjarbaru) into pref "61" (DA).
     pub(crate) fn ingest_mirrored_da_into_61(
         &self,
@@ -345,6 +368,19 @@ pub(crate) fn is_sby_mirrored_jtm_kor(kor: &str) -> bool {
         kor.trim().to_ascii_uppercase().as_str(),
         "JTM1" | "JTML1" | "JTM2" | "JTM5"
     )
+}
+
+pub(crate) fn jateng_mirrored_target_pref(kor: &str) -> Option<&'static str> {
+    match kor.trim().to_ascii_uppercase().as_str() {
+        "K1" | "K2" | "K3" => Some("0"),
+        "S1" | "S2" => Some("60"),
+        "B1" => Some("59"),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_jateng_mirrored_for_pref(target_pref: &str, kor: &str) -> bool {
+    jateng_mirrored_target_pref(kor) == Some(target_pref)
 }
 
 pub(crate) fn prefix_corridor_code(prefix: &str, kor: Option<String>) -> Option<String> {
@@ -561,6 +597,9 @@ async fn connect_upstream(
                             if let Some(sby_bus) = cache.ingest_mirrored_jtm_into_sby(pref, &raw, now) {
                                 broadcast_bus(&io, &sby_bus);
                             }
+                            if let Some(jtg_bus) = cache.ingest_mirrored_jateng(pref, &raw, now) {
+                                broadcast_bus(&io, &jtg_bus);
+                            }
                             if let Some(da_bus) = cache.ingest_mirrored_da_into_61(pref, &raw, now) {
                                 broadcast_bus(&io, &da_bus);
                             }
@@ -724,5 +763,52 @@ mod tests {
         let m_bjb = da.iter().find(|b| b.id == "bjb-2").unwrap();
         assert_eq!(m_bjb.corridor.as_deref(), Some("BJB-K2"));
         assert_eq!(m_bjb.next_halte.as_deref(), Some("bjb:0042002"));
+    }
+
+    #[test]
+    fn mirrors_jateng_corridors_into_semarang_solo_and_banyumas() {
+        let cache = LiveCache::default();
+        let now = 1_795_092_081;
+
+        for (id, kor, shel) in [
+            ("jtg-k1", "K1", "0010001"),
+            ("jtg-k2", "K2", "0010002"),
+            ("jtg-k3", "K3", "0010003"),
+            ("jtg-s1", "S1", "0020001"),
+            ("jtg-s2", "S2", "0020002"),
+            ("jtg-b1", "B1", "0030001"),
+            ("jtg-p1", "P1", "0040001"),
+        ] {
+            let mut b = sample();
+            b.id = id.into();
+            b.kor = Some(kor.into());
+            b.dt_server = Some("2026-11-19 19:41:19".into());
+            b.new_shel_t = Some(shel.into());
+            let mirrored = cache.ingest_mirrored_jateng("3", &b, now);
+            assert_eq!(mirrored.is_some(), kor != "P1", "kor={kor}");
+            assert!(cache.ingest("3", b, now).is_some());
+        }
+
+        let smg = cache.snapshot("0", now);
+        assert_eq!(smg.len(), 3);
+        assert!(smg.iter().all(|b| b.pref == "0" && b.next_halte.as_deref().unwrap().starts_with("jtg:")));
+
+        let solo = cache.snapshot("60", now);
+        assert_eq!(solo.len(), 2);
+        assert!(solo.iter().any(|b| b.corridor.as_deref() == Some("S1")));
+        assert!(solo.iter().any(|b| b.corridor.as_deref() == Some("S2")));
+
+        let bms = cache.snapshot("59", now);
+        assert_eq!(bms.len(), 1);
+        assert_eq!(bms[0].corridor.as_deref(), Some("B1"));
+
+        // Reassigning a Semarang K1 bus onto P1 removes it from pref "0"
+        let mut moved = sample();
+        moved.id = "jtg-k1".into();
+        moved.kor = Some("P1".into());
+        moved.dt_server = Some("2026-11-19 19:41:25".into());
+        assert!(cache.ingest_mirrored_jateng("3", &moved, now + 10).is_none());
+        assert_eq!(cache.snapshot("0", now + 10).len(), 2);
+        assert_eq!(cache.snapshot("3", now + 10).len(), 7);
     }
 }

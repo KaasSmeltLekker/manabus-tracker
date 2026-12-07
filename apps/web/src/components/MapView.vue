@@ -51,6 +51,8 @@ const {
   stops,
   operator,
   corridorColors,
+  hiddenCombinedCorridorKeys,
+  hideCombinedForCurrentCity,
   userLocation,
   locationPanSeq,
   trackingLocation,
@@ -222,7 +224,14 @@ function buildStopPopup(stop: BusStop, colorMap: Record<string, string>): HTMLEl
   title.textContent = stop.sh_name;
   wrap.appendChild(title);
 
-  const allBadges = stopServingCorridors(stop, stops.value, colorMap, store.pref);
+  const allBadges = stopServingCorridors(
+    stop,
+    stops.value,
+    colorMap,
+    store.pref,
+    corridors.value,
+    hiddenCombinedCorridorKeys.value,
+  );
   const activeKey = props.mode === "single" ? selectedCorridor.value?.trim().toUpperCase() ?? "" : "";
   const activeCorridor = activeKey ? findCorridorByCode(corridors.value, activeKey) : undefined;
   const activeTargets = [
@@ -724,13 +733,16 @@ watch([visibleCorridorLines, selectedCorridor, () => props.mode], () => {
   fitSelectedRoute();
 });
 watch(
-  [visibleStops, selectedCorridor, corridorColors, () => props.mode],
+  [visibleStops, selectedCorridor, corridorColors, corridors, hideCombinedForCurrentCity, () => props.mode],
   syncStops,
 );
 watch(
-  [busesVersion, selectedCorridor, corridorColors, corridors],
+  [busesVersion, selectedCorridor, corridorColors, corridors, hideCombinedForCurrentCity],
   scheduleSyncMarkers,
 );
+watch(hideCombinedForCurrentCity, () => {
+  map?.closePopup();
+});
 watch(userLocation, syncUserLocation, { deep: true });
 watch(locationPanSeq, (seq) => {
   if (seq > 0 && map && userLocation.value) {

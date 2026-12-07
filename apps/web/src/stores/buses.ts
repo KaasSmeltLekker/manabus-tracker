@@ -7,6 +7,7 @@ import {
   type Bus,
   type BusStop,
   type CityPopup,
+  type CombinedTrackingConfig,
   type Corridor,
   type CorridorLine,
   type Direction,
@@ -14,6 +15,7 @@ import {
   type RawStop,
   type UserLocation,
   OPERATORS,
+  combinedTrackingForPref,
   compactCode,
   compareCorridorCodes,
   corridorCode,
@@ -26,6 +28,7 @@ import {
   defaultCorridorGroup,
   findCorridorByCode,
   formatStopLabel,
+  isCombinedCorridor,
   isMergedCorridorCode,
   lookupCorridorValue,
   mergeGroupNames,
@@ -42,8 +45,9 @@ import {
   stopServingCorridors,
 } from "./arrivals";
 
-export type { Bus, BusStop, CityPopup, Corridor, CorridorLine, MenuLink };
+export type { Bus, BusStop, CityPopup, CombinedTrackingConfig, Corridor, CorridorLine, MenuLink };
 export {
+  combinedTrackingForPref,
   compareCorridorCodes,
   contrastText,
   corridorBadgeLabel,
@@ -60,6 +64,7 @@ export {
   formatIdleAge,
   formatOperatingHours,
   formatStopLabel,
+  isCombinedCorridor,
   isMergedCorridorCode,
   lookupCorridorValue,
   mergeGroupNames,
@@ -490,7 +495,7 @@ function normalizeStopRow(
   const corridorColors: string[] = [];
   for (let i = 0; i < rawCodes.length; i++) {
     const code = rawCodes[i];
-    if (!code || isMergedCorridorCode(code, pref)) continue;
+    if (!code || isMergedCorridorCode(code, pref) || corridors.includes(code)) continue;
     corridors.push(code);
     corridorColors.push(
       rawColors[i] ?? normalizeColor(r.color) ?? fallbackColor ?? "#64748b",
@@ -735,6 +740,33 @@ function mergeCombinedStops(
   return out;
 }
 
+const HIDE_COMBINED_STORAGE_KEY = "manabus.hideCombined.v1";
+
+function loadHideCombinedByPref(): Record<string, boolean> {
+  if (typeof localStorage === "undefined") return {};
+  try {
+    const raw = localStorage.getItem(HIDE_COMBINED_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v === true) out[k] = true;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveHideCombinedByPref(map: Record<string, boolean>): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(HIDE_COMBINED_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+  }
+}
+
 export const useBusStore = defineStore("buses", {
   state: () => ({
     buses: {} as Record<string, Bus>,
@@ -748,6 +780,7 @@ export const useBusStore = defineStore("buses", {
     loadingCorridors: false,
     loadedPref: null as string | null,
     selectedCorridor: null as string | null,
+    hideCombinedByPref: loadHideCombinedByPref(),
     trackingLocation: false,
     refreshingLocation: false,
     userLocation: null as UserLocation | null,
@@ -766,18 +799,80 @@ export const useBusStore = defineStore("buses", {
 
   getters: {
     operator: (s) => OPERATORS.find((o) => o.pref === s.pref) ?? OPERATORS[0],
-    liveCount: (s) => Object.values(s.buses).filter((b) => !b.stale).length,
-    staleCount: (s) => Object.values(s.buses).filter((b) => b.stale).length,
-    totalCount: (s) => Object.keys(s.buses).length,
-    visibleCorridors: (s): Corridor[] =>
-      s.corridors
-        .filter((c) => !isMergedCorridorCode(corridorCode(c), s.pref))
+    combinedTrackingConfig: (s): CombinedTrackingConfig | null => combinedTrackingForPref(s.pref),
+    hideCombinedForCurrentCity: (s): boolean =>
+      Boolean(combinedTrackingForPref(s.pref) && s.hideCombinedByPref[s.pref]),
+    hiddenCombinedCorridorKeys(s): Set<string> {
+      const keys = new Set<string>();
+      const cfg = combinedTrackingForPref(s.pref);
+      if (!cfg || !s.hideCombinedByPref[s.pref]) return keys;
+      for (const fallback of cfg.fallbackCodes) {
+        keys.add(fallback);
+        keys.add(compactCode(fallback));
+      }
+      for (const c of s.corridors) {
+        if (!isCombinedCorridor(c, s.pref)) continue;
+        const k = corridorKey(c);
+        const dc = corridorCode(c);
+        if (k) {
+          keys.add(k);
+          keys.add(compactCode(k));
+        }
+        if (dc) {
+          keys.add(dc);
+          keys.add(compactCode(dc));
+        }
+      }
+      return keys;
+    },
+    liveCount(): number {
+      const hidden = this.hiddenCombinedCorridorKeys;
+      return Object.values(this.buses).filter((b) => {
+        if (b.stale) return false;
+        if (hidden.size === 0 || !b.corridor) return true;
+        const raw = b.corridor.trim().toUpperCase();
+        const tracked = trackingCorridorKey(raw, this.pref);
+        const resolved = resolveCorridorAlias(this.corridors, tracked);
+        return !hidden.has(raw) && !hidden.has(tracked) && !hidden.has(resolved);
+      }).length;
+    },
+    staleCount(): number {
+      const hidden = this.hiddenCombinedCorridorKeys;
+      return Object.values(this.buses).filter((b) => {
+        if (!b.stale) return false;
+        if (hidden.size === 0 || !b.corridor) return true;
+        const raw = b.corridor.trim().toUpperCase();
+        const tracked = trackingCorridorKey(raw, this.pref);
+        const resolved = resolveCorridorAlias(this.corridors, tracked);
+        return !hidden.has(raw) && !hidden.has(tracked) && !hidden.has(resolved);
+      }).length;
+    },
+    totalCount(): number {
+      const hidden = this.hiddenCombinedCorridorKeys;
+      if (hidden.size === 0) return Object.keys(this.buses).length;
+      return Object.values(this.buses).filter((b) => {
+        if (!b.corridor) return true;
+        const raw = b.corridor.trim().toUpperCase();
+        const tracked = trackingCorridorKey(raw, this.pref);
+        const resolved = resolveCorridorAlias(this.corridors, tracked);
+        return !hidden.has(raw) && !hidden.has(tracked) && !hidden.has(resolved);
+      }).length;
+    },
+    visibleCorridors(s): Corridor[] {
+      const hideCombined = this.hideCombinedForCurrentCity;
+      return s.corridors
+        .filter((c) => {
+          if (isMergedCorridorCode(corridorCode(c), s.pref)) return false;
+          if (hideCombined && isCombinedCorridor(c, s.pref)) return false;
+          return true;
+        })
         .sort((a, b) => {
           const oa = typeof a.sort_order === "number" ? a.sort_order : Number.MAX_SAFE_INTEGER;
           const ob = typeof b.sort_order === "number" ? b.sort_order : Number.MAX_SAFE_INTEGER;
           if (oa !== ob) return oa - ob;
           return compareCorridorCodes(corridorCode(a), corridorCode(b));
-        }),
+        });
+    },
     corridorColors: (s): Record<string, string> => {
       const map: Record<string, string> = {};
       for (const c of s.corridors) {
@@ -834,12 +929,26 @@ export const useBusStore = defineStore("buses", {
       return counts;
     },
     visibleBuses(s): Record<string, Bus> {
+      const hidden = this.hiddenCombinedCorridorKeys;
+      const isBusHidden = (b: Bus): boolean => {
+        if (hidden.size === 0 || !b.corridor) return false;
+        const raw = b.corridor.trim().toUpperCase();
+        const tracked = trackingCorridorKey(raw, s.pref);
+        const resolved = resolveCorridorAlias(s.corridors, tracked);
+        return hidden.has(raw) || hidden.has(tracked) || hidden.has(resolved);
+      };
       if (!s.selectedCorridor) {
-        return s.buses;
+        if (hidden.size === 0) return s.buses;
+        const filtered: Record<string, Bus> = {};
+        for (const [id, b] of Object.entries(s.buses)) {
+          if (!isBusHidden(b)) filtered[id] = b;
+        }
+        return filtered;
       }
       const target = s.selectedCorridor;
       const filtered: Record<string, Bus> = {};
       for (const [id, b] of Object.entries(s.buses)) {
+        if (isBusHidden(b)) continue;
         const rawCode = b.corridor?.trim().toUpperCase();
         const tracked = rawCode ? trackingCorridorKey(rawCode, s.pref) : undefined;
         const code = tracked ? resolveCorridorAlias(s.corridors, tracked) : undefined;
@@ -850,11 +959,32 @@ export const useBusStore = defineStore("buses", {
       return filtered;
     },
     visibleStops(s): BusStop[] {
+      const cfg = this.combinedTrackingConfig;
+      const hidden = this.hiddenCombinedCorridorKeys;
       if (!s.selectedCorridor) {
-        return s.stops;
+        if (hidden.size === 0) return s.stops;
+        return s.stops.filter((stop) => {
+          if (cfg && stop.sh_id.startsWith(cfg.stopPrefix)) return false;
+          if (stop.corridors.length === 0) return true;
+          return stop.corridors.some((raw) => {
+            const code = raw.trim().toUpperCase();
+            const canonical = resolveCorridorAlias(s.corridors, code);
+            return !hidden.has(code) && !hidden.has(canonical);
+          });
+        });
       }
       const target = s.selectedCorridor;
       const corridor = findCorridorByCode(s.corridors, target);
+      if (hidden.size > 0) {
+        const targetCanonical = resolveCorridorAlias(s.corridors, target.trim().toUpperCase());
+        if (
+          hidden.has(target.trim().toUpperCase()) ||
+          hidden.has(targetCanonical) ||
+          (corridor && isCombinedCorridor(corridor, s.pref))
+        ) {
+          return [];
+        }
+      }
       const displayCode = corridor ? corridorCode(corridor) : "";
       const hasUniqueDisplay =
         Boolean(displayCode) &&
@@ -936,12 +1066,16 @@ export const useBusStore = defineStore("buses", {
       }
       return mergeCombinedStops(legA, legB, [], customA, customB);
     },
-    corridorLines: (s): CorridorLine[] => {
+    corridorLines(s): CorridorLine[] {
+      const hideCombined = this.hideCombinedForCurrentCity;
       const lines: CorridorLine[] = [];
       for (const c of s.corridors) {
         const code = corridorKey(c);
         const displayCode = corridorCode(c);
         if (isMergedCorridorCode(code, s.pref) || isMergedCorridorCode(displayCode, s.pref)) {
+          continue;
+        }
+        if (hideCombined && isCombinedCorridor(c, s.pref)) {
           continue;
         }
         const segments = [corridorLegPoints(c, "a"), corridorLegPoints(c, "b")].filter(
@@ -965,6 +1099,9 @@ export const useBusStore = defineStore("buses", {
       }
       const corridor = findCorridorByCode(this.corridors, this.selectedCorridor);
       if (!corridor) return [];
+      if (this.hideCombinedForCurrentCity && isCombinedCorridor(corridor, this.pref)) {
+        return [];
+      }
       const segA = corridorLegPoints(corridor, "a");
       const segB = corridorLegPoints(corridor, "b");
       const segments = [segA, segB].filter((seg) => seg.length >= 2);
@@ -1526,6 +1663,17 @@ export const useBusStore = defineStore("buses", {
       this.refreshingLocation = false;
       this.userLocation = null;
       this.locationError = null;
+    },
+
+    toggleHideCombined(pref?: string) {
+      const targetPref = pref ?? this.pref;
+      if (!combinedTrackingForPref(targetPref)) return;
+      this.hideCombinedByPref = {
+        ...this.hideCombinedByPref,
+        [targetPref]: !this.hideCombinedByPref[targetPref],
+      };
+      saveHideCombinedByPref(this.hideCombinedByPref);
+      this.busesVersion++;
     },
 
     disconnectLive() {
