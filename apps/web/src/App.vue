@@ -1075,6 +1075,34 @@ watch([currentRoute, corridors, stops], ([route, list]) => {
   font-style: normal;
   font-display: swap;
 }
+@font-face {
+  font-family: "Circular Std";
+  src: url("/fonts/CircularStd-Medium.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Circular Std";
+  src: url("/fonts/CircularStd-Medium.ttf") format("truetype");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Circular Std";
+  src: url("/fonts/CircularStd-Bold.ttf") format("truetype");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Circular Std";
+  src: url("/fonts/CircularStd-Bold.ttf") format("truetype");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
 :root {
   color-scheme: dark;
   --font-ui: "Noto Sans", system-ui, -apple-system, sans-serif;
@@ -1218,6 +1246,9 @@ watch([currentRoute, corridors, stops], ([route, list]) => {
 }
 :root[data-city="semarang"] {
   --font-ui: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
+}
+:root[data-city="bandung"] {
+  --font-ui: "Circular Std", "Noto Sans", system-ui, -apple-system, sans-serif;
 }
 html,
 body,

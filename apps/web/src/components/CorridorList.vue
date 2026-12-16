@@ -68,6 +68,38 @@ const TRANSIT_MAPS: Record<string, { href: string; meta: string }> = {
     href: "https://upload.wikimedia.org/wikipedia/commons/0/09/Bus_Map_of_Denpasar_Raya.pdf",
     meta: "Bus Map of Denpasar Raya",
   },
+  "63": {
+    href: "https://transportforbandung.org/assets/peta/Peta_FDTB_November_2026.pdf",
+    meta: "Peta Transportasi Bandung Raya",
+  },
+  "3101": {
+    href: "https://transportforjakarta.or.id/wp-content/uploads/2026/09/2026-08c-Peta-Integrasi-Jakarta-FDTJ-Web-3.pdf",
+    meta: "Peta Integrasi Transportasi Umum Jakarta",
+  },
+  "6": {
+    href: "https://drive.google.com/file/d/1SPf25vPtoTfwHtwaspUsmWS-VqJRZWW6/view",
+    meta: "Peta Transportasi Kota Tangerang",
+  },
+  "68": {
+    href: "https://transportforjakarta.or.id/wp-content/uploads/2026/08/2608a-Peta-Transportasi-Umum-Massal-Kota-Bogor-web.pdf",
+    meta: "Peta Transportasi Kota Bogor",
+  },
+  "59": {
+    href: "https://s.id/TransitMapBMS",
+    meta: "Peta Transportasi Banyumas",
+  },
+  "3502": {
+    href: "https://transportforjakarta.or.id/wp-content/uploads/2026/03/Peta-BRT-Medan-2026.pdf",
+    meta: "Peta Transportasi Medan Raya",
+  },
+  "13": {
+    href: "https://drive.google.com/file/d/1-iflQabQELSZOGQR1Lp1e6Dlf7QFJohe/view",
+    meta: "Peta Transportasi Kota Palembang",
+  },
+  "23": {
+    href: "https://upload.wikimedia.org/wikipedia/commons/6/65/Transit_Network_Map_of_Makassar.pdf",
+    meta: "Peta Jaringan Transportasi Makassar",
+  },
 };
 
 const transitMap = computed(() => TRANSIT_MAPS[pref.value] ?? null);
@@ -274,7 +306,7 @@ function onSelectStop(stop: BusStop, preferredCode?: string, targetCity?: CityId
       </div>
     </div>
 
-    <div v-if="!isSearchOnly || normalizedQuery || loadError" class="list-scroll">
+    <div v-if="!isSearchOnly || normalizedQuery || loadError || Boolean(transitMap)" class="list-scroll">
       <button
         v-if="showAllRoutesButton && !normalizedQuery"
         type="button"
@@ -361,7 +393,7 @@ function onSelectStop(stop: BusStop, preferredCode?: string, targetCity?: CityId
       </template>
 
       <div
-        v-if="filteredCorridors.length === 0 && matchedStops.length === 0"
+        v-if="filteredCorridors.length === 0 && matchedStops.length === 0 && (!isSearchOnly || Boolean(normalizedQuery) || Boolean(loadError))"
         class="empty-state"
       >
         <template v-if="loadError && !normalizedQuery">

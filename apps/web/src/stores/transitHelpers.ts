@@ -182,6 +182,7 @@ export type TargetCityId =
   | "balikpapan"
   | "palu"
   | "donggala"
+  | "makassar"
   | "manado"
   | "bogor";
 
@@ -358,7 +359,7 @@ export const OPERATORS: Operator[] = [
   {
     pref: "6",
     city: "tangerang",
-    shortCode: "TGR",
+    shortCode: "TNG",
     label: "Tangerang",
     name: "Trans Tangerang Tayo",
     center: [-6.180141, 106.633685],
@@ -522,6 +523,20 @@ export const OPERATORS: Operator[] = [
     accentHover: "#d97706",
     accentFg: "#ffffff",
     ringBg: "rgba(180, 83, 9, 0.22)",
+  },
+  {
+    pref: "23",
+    city: "makassar",
+    shortCode: "MKS",
+    label: "Makassar",
+    name: "Trans Sulsel",
+    center: [-5.1477, 119.4327],
+    source: "brt",
+    region: "sulawesi",
+    accent: "#0eb6d7",
+    accentHover: "#22c5e5",
+    accentFg: "#0f172a",
+    ringBg: "rgba(14, 182, 215, 0.22)",
   },
 ];
 

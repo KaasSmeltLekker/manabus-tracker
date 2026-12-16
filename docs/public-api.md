@@ -23,7 +23,7 @@ API JSON *read-only* dari `manabus-proxy`. No need for an API key, CORS is alrea
 - **`stops` (Jakarta)**: Field `id`-nya pakai *slug* nama halte/bus stop huruf kecil (contoh: `petojo`, `monumen-nasional`) dan `is_hub` (`true` buat halte BRT, `false` buat bus stop non-BRT), jadi bukan pakai kode internal *upstream* yang bikin pusing.
 - **`buses`**: Format datanya sudah diseragamkan (`id`, `name`, `plate`, `corridor`, `lat`, `lng`, `heading`, `speed_kmh`, `passengers`, `toward`, `next_stop_id`, `prev_stop_id`, `fix_age_s`, `stopped_s`, `stale`, `parked`).
 
-## Kode `:city` (25 Wilayah)
+## Kode `:city` (26 Wilayah)
 
 Bebas mau pakai *slug* nama kota, singkatan, atau kode `pref`-nya:
 
@@ -53,6 +53,7 @@ Bebas mau pakai *slug* nama kota, singkatan, atau kode `pref`-nya:
 | Kota Palembang (Teman Bus) | Trans Musi | `trans-musi`, `musi`, `palembang-bts`, `msi`, `64` |
 | Kota Balikpapan (Teman Bus) | Balikpapan City Trans | `balikpapan`, `bct`, `bpn`, `71` |
 | Kota Manado (Teman Bus) | Trans Manado | `manado`, `mdc`, `db`, `100` |
+| Kota Makassar | Trans Sulsel | `makassar`, `mks`, `sulsel`, `mamminasata`, `dd`, `23` |
 | Kota Bogor | BisKita Trans Pakuan | `bogor`, `biskita`, `pakuan`, `bgr`, `boo`, `boo/f`, `68` |
 
 ## Contoh Penggunaan

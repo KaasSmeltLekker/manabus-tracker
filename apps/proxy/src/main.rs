@@ -536,7 +536,7 @@ async fn main() -> anyhow::Result<()> {
                 warm_entry(&warm_state, "routes:60".into(), || fetch_routes_merged(&warm_state, "60")),
             );
         }
-        for pref in ["3", "4", "6", "7", "9", "10", "11", "12", "13", "70", "3502"] {
+        for pref in ["3", "4", "6", "7", "9", "10", "11", "12", "13", "23", "70", "3502"] {
             warm_entry(&warm_state, format!("corridors:{pref}"), || fetch_corridors_merged(&warm_state, pref)).await;
             warm_entry(&warm_state, format!("routes:{pref}"), || fetch_routes_merged(&warm_state, pref)).await;
         }
