@@ -1,6 +1,6 @@
 # ManaBus? Public API (`v1`)
 
-API JSON *read-only* dari `manabus-proxy`. No need for an API key, CORS is already open (`*`), lengkap dengan header `X-Content-Type-Options: nosniff`. Data yang dikasih pure real-time telemetry di lapangan (fake/units units will not pop up too).
+API JSON *read-only* dari `manabus-proxy`. No need for an API key, CORS is already open (`*`), lengkap dengan header `X-Content-Type-Options: nosniff`. Data yang dikasih pure real-time telemetry di lapangan (fake/dummy units will not pop up too).
 
 - **Base URL**: `https://manabus-proxy-latest.onrender.com/api/v1` (atau pakai `https://<domain-kamu>/api/v1`, kalau jalanin lokal: `http://localhost:8080/api/v1`)
 - **Rate limit**: Maksimal `120` req/menit per IP. Kalau kebablasan, bakal kena `429` plus header `Retry-After`. Header `X-RateLimit-Limit` dan `X-RateLimit-Remaining` selalu ikut di tiap respons biar gampang pantau kuota.
