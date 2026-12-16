@@ -20,7 +20,8 @@ type PageRoute =
   | { name: "admin" }
   | { name: "city"; city: CityId }
   | { name: "all"; city: CityId }
-  | { name: "corridor"; city: CityId; code: string };
+  | { name: "corridor"; city: CityId; code: string }
+  | { name: "stop"; city: CityId; stopId: string };
 
 const REGION_ID_SET = new Set<string>(REGIONS.map((r) => r.id));
 
@@ -51,6 +52,7 @@ const CITY_SLUG_PATTERN = [...OPERATORS.map((op) => op.city), ...Object.keys(LEG
 const RE_CITY = new RegExp(`^/(${CITY_SLUG_PATTERN})/?$`, "i");
 const RE_CITY_ALL = new RegExp(`^/(${CITY_SLUG_PATTERN})/semua/?$`, "i");
 const RE_CITY_CORRIDOR = new RegExp(`^/(${CITY_SLUG_PATTERN})/rute/([^/]+)/?$`, "i");
+const RE_CITY_STOP = new RegExp(`^/(${CITY_SLUG_PATTERN})/halte/([^/]+)/?$`, "i");
 
 function resolveCitySlug(raw: string): CityId | null {
   const key = raw.toLowerCase();
@@ -111,6 +113,19 @@ function parsePath(rawPathname: string): PageRoute {
     if (city) {
       const code = normalizeCorridorParam(cityCorridorMatch[2], city);
       if (code) return { name: "corridor", city, code };
+    }
+    return { name: "home" };
+  }
+
+  const cityStopMatch = pathname.match(RE_CITY_STOP);
+  if (cityStopMatch) {
+    const city = resolveCitySlug(cityStopMatch[1]);
+    if (city) {
+      try {
+        const stopId = decodeURIComponent(cityStopMatch[2]).trim().toLowerCase();
+        if (stopId) return { name: "stop", city, stopId };
+      } catch {
+      }
     }
     return { name: "home" };
   }
@@ -183,6 +198,21 @@ export function goCorridor(code: string, city?: CityId) {
     crossCityReturns.push({ toPath: targetPath, fromPath });
   }
   navigate(targetPath);
+}
+
+export function goStop(stopId: string, city?: CityId) {
+  const targetCity = city ?? activeCity();
+  const id = stopId.trim().toLowerCase();
+  if (!id) return;
+  navigate(`/${targetCity}/halte/${encodeURIComponent(id)}`);
+}
+
+export function goBackFromStop() {
+  if (internalDepth > 0) {
+    window.history.back();
+  } else {
+    goCity(activeCity());
+  }
 }
 
 export function goBackFromCorridor() {

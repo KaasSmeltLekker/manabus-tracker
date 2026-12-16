@@ -21,6 +21,7 @@ import {
   normalizeColor,
   resolveCorridorAlias,
   sameCorridorCode,
+  tjRouteCategoryLabel,
   useBusStore,
   type Bus,
   type BusStop,
@@ -43,6 +44,8 @@ const {
   stops,
   legStops,
   selectedCorridor,
+  focusedTjRoute,
+  tjAllRoutes,
   visibleBuses,
   visibleStops,
   corridorColors,
@@ -53,20 +56,32 @@ const corridor = computed(
   () => findCorridorByCode(corridors.value, props.code) ?? null,
 );
 
+const tjRouteMeta = computed(() => {
+  if (pref.value !== "3101") return null;
+  if (focusedTjRoute.value && sameCorridorCode(focusedTjRoute.value.code, props.code)) {
+    return focusedTjRoute.value;
+  }
+  return tjAllRoutes.value.find((r) => sameCorridorCode(r.code, props.code)) ?? null;
+});
+
 const routeColor = computed(
   () =>
     normalizeColor(corridor.value?.color) ??
+    normalizeColor(tjRouteMeta.value?.color) ??
     lookupCorridorValue(corridorColors.value, props.code) ??
     "#0284c7",
 );
 
 const routeName = computed(() =>
-  corridor.value ? corridorDisplayName(corridor.value) : props.code,
+  corridor.value ? corridorDisplayName(corridor.value) : (tjRouteMeta.value?.name || props.code),
 );
 
-const routeVia = computed(() =>
-  corridor.value ? corridorDisplayVia(corridor.value) : null,
-);
+const routeVia = computed(() => {
+  if (pref.value === "3101") {
+    return tjRouteCategoryLabel(tjRouteMeta.value?.code ?? props.code, tjRouteMeta.value?.desc);
+  }
+  return corridor.value ? corridorDisplayVia(corridor.value) : (tjRouteMeta.value?.desc || null);
+});
 
 const operatingHours = computed(() =>
   formatOperatingHours(corridor.value?.jam_operasional),
@@ -133,9 +148,6 @@ function busChipTitle(bus: Bus): string {
   const label = bus.name || bus.plate || bus.id;
   if (bus.stale) {
     return `${label} · Idle (${formatIdleAge(bus.fix_age_s)}) · Klik untuk lihat lokasi terakhir`;
-  }
-  if (bus.speed != null && Math.round(bus.speed) > 0) {
-    return `${label} · ${Math.round(bus.speed)} km/jam · Klik untuk fokus`;
   }
   return `${label} · Aktif · Klik untuk fokus`;
 }
@@ -315,7 +327,11 @@ const otherRoutesByStopId = computed(() => {
 </script>
 
 <template>
-  <section class="route-panel" :style="{ '--route-color': routeColor }">
+  <section
+    class="route-panel"
+    :class="{ 'compact-no-stops': pref === '3101' }"
+    :style="{ '--route-color': routeColor }"
+  >
     <div class="panel-top">
       <button type="button" class="back-btn" @click="goBackFromCorridor()">
         <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -397,8 +413,9 @@ const otherRoutesByStopId = computed(() => {
       </div>
     </div>
 
-    <div v-if="visibleStops.length === 0" class="empty">Memuat halte…</div>
-    <ul v-else class="stop-timeline">
+    <template v-if="pref !== '3101'">
+      <div v-if="visibleStops.length === 0" class="empty">Memuat halte…</div>
+      <ul v-else class="stop-timeline">
       <li
         v-for="(stop, idx) in visibleStops"
         :key="`${stop.sh_id}-${idx}`"
@@ -435,7 +452,8 @@ const otherRoutesByStopId = computed(() => {
           </template>
         </div>
       </li>
-    </ul>
+      </ul>
+    </template>
   </section>
 </template>
 
@@ -446,6 +464,17 @@ const otherRoutesByStopId = computed(() => {
   height: 100%;
   min-height: 0;
   color: var(--text-primary);
+}
+.route-panel.compact-no-stops {
+  height: auto;
+  padding-bottom: 12px;
+}
+.route-panel.compact-no-stops .bus-bar {
+  padding: 10px 0 0;
+  border-bottom: none;
+}
+.route-panel.compact-no-stops .bus-chips {
+  max-height: 112px;
 }
 .panel-top {
   padding: 10px 14px 0;

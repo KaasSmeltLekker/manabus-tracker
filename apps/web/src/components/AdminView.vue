@@ -118,15 +118,13 @@ interface StopEntry {
   bold: boolean;
 }
 
-const SESSION_KEY = "ndibise-admin-key";
-
 const store = useBusStore();
 const usernameInput = ref("");
 const secretInput = ref("");
 const showUsername = ref(true);
 const showPassword = ref(false);
 const activeUsername = ref("");
-const activeSecret = ref("");
+const activeToken = ref("");
 const unlocked = ref(false);
 const checkingAuth = ref(true);
 const authError = ref("");
@@ -486,12 +484,19 @@ async function saveMenuLinks() {
 
 async function adminFetch(url: string, init: RequestInit = {}) {
   const headers = new Headers(init.headers);
-  headers.set("X-Admin-Username", activeUsername.value);
-  headers.set("X-Admin-Secret", activeSecret.value);
+  headers.set("X-Requested-With", "fetch");
+  if (activeToken.value) {
+    headers.set("Authorization", `Bearer ${activeToken.value}`);
+  }
   if (init.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
-  const resp = await fetch(apiUrl(url), { ...init, headers, cache: "no-store" });
+  const resp = await fetch(apiUrl(url), {
+    ...init,
+    headers,
+    credentials: "include",
+    cache: "no-store",
+  });
   if (resp.status === 401) {
     lockPanel("Sesi berakhir atau kredensial tidak valid.");
     throw new Error("Unauthorized");
@@ -533,23 +538,39 @@ async function loadAdminState() {
   }
 }
 
-type AuthCheckResult = "ok" | "invalid" | "unconfigured" | "ratelimited" | "unreachable";
+type AuthCheckResult =
+  | { status: "ok"; username: string; token: string }
+  | { status: "invalid" | "unconfigured" | "ratelimited" | "unreachable" };
 
 async function verifyKey(username: string, secret: string): Promise<AuthCheckResult> {
   try {
     const resp = await fetch(apiUrl("/api/admin/auth"), {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "fetch",
+      },
+      credentials: "include",
       body: JSON.stringify({ username, secret }),
       cache: "no-store",
     });
-    if (resp.ok) return "ok";
-    if (resp.status === 401) return "invalid";
-    if (resp.status === 429) return "ratelimited";
-    if (resp.status === 503) return "unconfigured";
-    return "unreachable";
+    if (resp.ok) {
+      const json = (await resp.json().catch(() => ({}))) as {
+        username?: unknown;
+        token?: unknown;
+      };
+      return {
+        status: "ok",
+        username: typeof json.username === "string" && json.username ? json.username : username,
+        token: typeof json.token === "string" ? json.token : "",
+      };
+    }
+    if (resp.status === 401) return { status: "invalid" };
+    if (resp.status === 429) return { status: "ratelimited" };
+    if (resp.status === 503) return { status: "unconfigured" };
+    return { status: "unreachable" };
   } catch {
-    return "unreachable";
+    return { status: "unreachable" };
   }
 }
 
@@ -563,31 +584,23 @@ async function submitUnlock() {
   checkingAuth.value = true;
   authError.value = "";
   try {
-    const status = await verifyKey(user, key);
-    if (status === "invalid") {
-      authError.value = "Username atau password salah.";
+    const res = await verifyKey(user, key);
+    if (res.status !== "ok") {
+      if (res.status === "invalid") {
+        authError.value = "Username atau password salah.";
+      } else if (res.status === "ratelimited") {
+        authError.value = "Terlalu banyak percobaan gagal. Coba lagi dalam beberapa menit.";
+      } else if (res.status === "unconfigured") {
+        authError.value = "ADMIN_SECRET belum dikonfigurasi di server.";
+      } else {
+        authError.value = "Proxy server tidak aktif atau gagal terhubung.";
+      }
       return;
     }
-    if (status === "ratelimited") {
-      authError.value = "Terlalu banyak percobaan gagal. Coba lagi dalam beberapa menit.";
-      return;
-    }
-    if (status === "unconfigured") {
-      authError.value = "ADMIN_SECRET belum dikonfigurasi di server.";
-      return;
-    }
-    if (status === "unreachable") {
-      authError.value = "Proxy server tidak aktif atau gagal terhubung.";
-      return;
-    }
-    activeUsername.value = user;
-    activeSecret.value = key;
+    activeUsername.value = res.username;
+    activeToken.value = res.token;
     unlocked.value = true;
     secretInput.value = "";
-    try {
-      sessionStorage.setItem(SESSION_KEY, JSON.stringify({ username: user, secret: key }));
-    } catch {
-    }
     await loadAdminState();
   } finally {
     checkingAuth.value = false;
@@ -595,14 +608,21 @@ async function submitUnlock() {
 }
 
 function lockPanel(msg = "") {
+  const token = activeToken.value;
   unlocked.value = false;
   activeUsername.value = "";
-  activeSecret.value = "";
+  activeToken.value = "";
   authError.value = msg;
-  try {
-    sessionStorage.removeItem(SESSION_KEY);
-  } catch {
+  const headers: Record<string, string> = { "X-Requested-With": "fetch" };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
   }
+  void fetch(apiUrl("/api/admin/logout"), {
+    method: "POST",
+    headers,
+    credentials: "include",
+    cache: "no-store",
+  }).catch(() => {});
 }
 
 async function switchCity(pref: AdminPref) {
@@ -2259,33 +2279,23 @@ async function removeBusEntry(bus: CustomBusRow) {
 }
 
 onMounted(async () => {
-  let savedUser = "";
-  let savedSecret = "";
   try {
-    const raw = sessionStorage.getItem(SESSION_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as { username?: unknown; secret?: unknown };
-      if (typeof parsed.username === "string" && typeof parsed.secret === "string") {
-        savedUser = parsed.username;
-        savedSecret = parsed.secret;
-      }
-    }
-  } catch {
-  }
-  if (!savedUser || !savedSecret) {
-    checkingAuth.value = false;
-    return;
-  }
-  try {
-    const status = await verifyKey(savedUser, savedSecret);
-    if (status === "ok") {
-      activeUsername.value = savedUser;
-      activeSecret.value = savedSecret;
+    const resp = await fetch(apiUrl("/api/admin/session"), {
+      headers: { "X-Requested-With": "fetch" },
+      credentials: "include",
+      cache: "no-store",
+    });
+    if (resp.ok) {
+      const json = (await resp.json().catch(() => ({}))) as {
+        username?: unknown;
+        token?: unknown;
+      };
+      activeUsername.value = typeof json.username === "string" ? json.username : "";
+      activeToken.value = typeof json.token === "string" ? json.token : "";
       unlocked.value = true;
       await loadAdminState();
-    } else if (status === "invalid") {
-      sessionStorage.removeItem(SESSION_KEY);
     }
+  } catch {
   } finally {
     checkingAuth.value = false;
   }

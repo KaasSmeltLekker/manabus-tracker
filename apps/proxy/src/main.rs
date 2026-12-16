@@ -2,33 +2,38 @@ mod admin;
 mod bali;
 mod bogor;
 mod crypto;
+mod jakarta;
 mod public_api;
 mod socket_bridge;
 mod temanbus;
 
 use admin::{
-    apply_corridor_overrides, apply_leg_stop_overrides_full, apply_stop_overrides, extract_secret,
-    extract_username, norm_code, resolve_upstream_leg_endpoints_with_dir, verify_secret, AdminStore,
-    CityPopup, CustomBus, CustomCorridor, CustomStop, GistConfig, MenuLink,
+    apply_corridor_overrides, apply_leg_stop_overrides_full, apply_stop_overrides, norm_code,
+    resolve_upstream_leg_endpoints_with_dir, verify_secret, AdminStore, CityPopup, CustomBus,
+    CustomCorridor, CustomStop, GistConfig, MenuLink,
 };
 use axum::{
     body::Bytes,
     extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State},
-    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
 };
 use crypto::AesKey;
-use serde::Deserialize;
+use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header as JwtHeader, Validation};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use socketioxide::SocketIo;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex as StdMutex,
+};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, RwLock};
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
@@ -40,6 +45,108 @@ const MAX_CACHE_ENTRIES: usize = 512;
 const ADMIN_MAX_FAILS: u32 = 8;
 const ADMIN_RATE_WINDOW: Duration = Duration::from_secs(15 * 60);
 const ADMIN_LIMITER_MAX_KEYS: usize = 1024;
+const ADMIN_SESSION_COOKIE: &str = "manabus_admin";
+const ADMIN_SESSION_TTL_SECS: u64 = 8 * 3600;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AdminSessionClaims {
+    sub: String,
+    jti: String,
+    iat: usize,
+    exp: usize,
+}
+
+struct AdminSessionManager {
+    signing_key: Vec<u8>,
+    revoked: StdMutex<HashMap<String, usize>>,
+    counter: AtomicU64,
+}
+
+impl AdminSessionManager {
+    fn from_env() -> Self {
+        let signing_key = std::env::var("ADMIN_SESSION_SECRET")
+            .ok()
+            .map(|v| v.trim().as_bytes().to_vec())
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(Self::generate_ephemeral_key);
+        Self::with_key(signing_key)
+    }
+
+    fn with_key(signing_key: Vec<u8>) -> Self {
+        Self {
+            signing_key,
+            revoked: StdMutex::new(HashMap::new()),
+            counter: AtomicU64::new(1),
+        }
+    }
+
+    fn generate_ephemeral_key() -> Vec<u8> {
+        let mut buf = [0u8; 32];
+        getrandom::getrandom(&mut buf).expect("OS CSPRNG unavailable");
+        buf.to_vec()
+    }
+
+    fn now_unix_secs() -> usize {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as usize
+    }
+
+    fn issue(&self, username: &str) -> anyhow::Result<String> {
+        let now = Self::now_unix_secs();
+        let exp = now.saturating_add(ADMIN_SESSION_TTL_SECS as usize);
+        let seq = self.counter.fetch_add(1, Ordering::Relaxed);
+        let jti = format!("{now}-{seq}");
+        let claims = AdminSessionClaims {
+            sub: username.to_string(),
+            jti,
+            iat: now,
+            exp,
+        };
+        let token = encode(
+            &JwtHeader::new(Algorithm::HS256),
+            &claims,
+            &EncodingKey::from_secret(&self.signing_key),
+        )?;
+        Ok(token)
+    }
+
+    fn decode_claims(&self, token: &str) -> Option<AdminSessionClaims> {
+        let mut validation = Validation::new(Algorithm::HS256);
+        validation.leeway = 0;
+        decode::<AdminSessionClaims>(
+            token,
+            &DecodingKey::from_secret(&self.signing_key),
+            &validation,
+        )
+        .ok()
+        .map(|data| data.claims)
+    }
+
+    fn verify(&self, token: &str) -> Option<AdminSessionClaims> {
+        let claims = self.decode_claims(token)?;
+        let now = Self::now_unix_secs();
+        let mut guard = self.revoked.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, &mut exp| exp > now);
+        if guard.contains_key(&claims.jti) {
+            return None;
+        }
+        Some(claims)
+    }
+
+    fn revoke(&self, token: &str) {
+        let Some(claims) = self.decode_claims(token) else {
+            return;
+        };
+        let now = Self::now_unix_secs();
+        let mut guard = self.revoked.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, &mut exp| exp > now);
+        if claims.exp > now {
+            guard.insert(claims.jti, claims.exp);
+        }
+    }
+}
 
 #[derive(Clone)]
 struct CachedEntry {
@@ -68,12 +175,19 @@ impl AdminRateLimiter {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|_, (_, first)| now.saturating_duration_since(*first) < ADMIN_RATE_WINDOW);
         if !guard.contains_key(key) && guard.len() >= ADMIN_LIMITER_MAX_KEYS {
-            if let Some(oldest) = guard
+            if let Some(evict) = guard
                 .iter()
+                .filter(|(_, (count, _))| *count < ADMIN_MAX_FAILS)
                 .min_by_key(|(_, (_, ts))| *ts)
                 .map(|(k, _)| k.clone())
+                .or_else(|| {
+                    guard
+                        .iter()
+                        .min_by_key(|(_, (_, ts))| *ts)
+                        .map(|(k, _)| k.clone())
+                })
             {
-                guard.remove(&oldest);
+                guard.remove(&evict);
             }
         }
         guard
@@ -104,14 +218,18 @@ pub(crate) struct AppState {
     pub(crate) temanbus_health: Option<socket_bridge::UpstreamHealth>,
     pub(crate) bali: Option<Arc<bali::BaliClient>>,
     pub(crate) bogor: Option<Arc<bogor::BogorClient>>,
+    pub(crate) jakarta: Option<Arc<jakarta::JakartaClient>>,
+    pub(crate) jakarta_health: Option<socket_bridge::UpstreamHealth>,
     io: SocketIo,
     token_cache: RwLock<Option<(String, Instant)>>,
     token_refresh_lock: Mutex<()>,
     response_cache: RwLock<HashMap<String, CachedEntry>>,
     in_flight: Mutex<HashSet<String>>,
     admin_limiter: AdminRateLimiter,
+    admin_sessions: AdminSessionManager,
     pub(crate) public_limiter: public_api::PublicRateLimiter,
     pub(crate) trust_proxy: bool,
+    allowed_origins: Vec<HeaderValue>,
 }
 
 fn is_fresh(age: Duration) -> bool {
@@ -128,6 +246,7 @@ fn json_bytes_response(body: Bytes, cache_control: &'static str) -> Response {
         [
             (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
             (header::CACHE_CONTROL, HeaderValue::from_static(cache_control)),
+            (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
         ],
         body,
     )
@@ -141,6 +260,7 @@ pub(crate) fn no_store_json(status: StatusCode, body: Value) -> Response {
         [
             (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
             (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
         ],
         bytes,
     )
@@ -203,20 +323,57 @@ fn parse_cors_origins(raw: &str) -> Vec<HeaderValue> {
         .collect()
 }
 
-fn build_cors_layer(raw: &str) -> CorsLayer {
+fn parse_explicit_cors_origins(raw: &str) -> Vec<HeaderValue> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "*")
+        .filter_map(|s| s.parse::<HeaderValue>().ok())
+        .collect()
+}
+
+fn resolve_allowed_origins(raw: &str) -> Vec<HeaderValue> {
     let trimmed = raw.trim();
-    let layer = if trimmed == "*" {
+    if trimmed == "*" {
+        return Vec::new();
+    }
+    let origins = parse_cors_origins(trimmed);
+    if origins.is_empty() {
+        vec![HeaderValue::from_static("http://localhost:5173")]
+    } else {
+        origins
+    }
+}
+
+fn build_cors_layer(raw: &str) -> CorsLayer {
+    let origins = resolve_allowed_origins(raw);
+    let layer = if origins.is_empty() {
         CorsLayer::new().allow_origin(Any)
     } else {
-        let origins = parse_cors_origins(trimmed);
-        if origins.is_empty() {
-            let fallback = HeaderValue::from_static("http://localhost:5173");
-            CorsLayer::new().allow_origin(fallback)
-        } else {
-            CorsLayer::new().allow_origin(AllowOrigin::list(origins))
-        }
+        CorsLayer::new().allow_origin(AllowOrigin::list(origins))
     };
     layer.allow_methods(Any).allow_headers(Any)
+}
+
+fn build_admin_cors_layer(raw: &str) -> CorsLayer {
+    let mut origins = parse_explicit_cors_origins(raw);
+    if origins.is_empty() {
+        tracing::warn!(
+            "ALLOW_ORIGIN is wildcard or empty; restricting admin CORS to explicit defaults"
+        );
+        origins = vec![
+            HeaderValue::from_static("http://localhost:5173"),
+            HeaderValue::from_static("https://manabus-tracker.pages.dev"),
+        ];
+    }
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(origins))
+        .allow_credentials(true)
+        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            HeaderName::from_static("x-requested-with"),
+        ])
 }
 
 async fn shutdown_signal() {
@@ -295,6 +452,17 @@ async fn main() -> anyhow::Result<()> {
     if let Some(bg) = bogor.as_ref() {
         bg.clone().spawn_poller(io.clone(), live.clone());
     }
+    let jakarta = jakarta::JakartaClient::from_env(http.clone());
+    let jakarta_health = if let Some(tj) = jakarta.as_ref() {
+        let tj_health = socket_bridge::UpstreamHealth::new();
+        jakarta::spawn_stream(tj.clone(), io.clone(), live.clone(), tj_health.clone());
+        Some(tj_health)
+    } else {
+        None
+    };
+
+    let allow_origin = std::env::var("ALLOW_ORIGIN").unwrap_or_else(|_| "http://localhost:5173".into());
+    let allowed_origins = resolve_allowed_origins(&allow_origin);
 
     let state = Arc::new(AppState {
         http,
@@ -312,20 +480,24 @@ async fn main() -> anyhow::Result<()> {
         temanbus_health,
         bali,
         bogor,
+        jakarta,
+        jakarta_health,
         io,
         token_cache: RwLock::new(None),
         token_refresh_lock: Mutex::new(()),
         response_cache: RwLock::new(HashMap::new()),
         in_flight: Mutex::new(HashSet::new()),
         admin_limiter: AdminRateLimiter::new(),
+        admin_sessions: AdminSessionManager::from_env(),
         public_limiter: public_api::PublicRateLimiter::new(),
         trust_proxy: std::env::var("TRUST_PROXY")
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")),
+        allowed_origins,
     });
 
-    let allow_origin = std::env::var("ALLOW_ORIGIN").unwrap_or_else(|_| "http://localhost:5173".into());
     let cors = build_cors_layer(&allow_origin);
+    let admin_cors = build_admin_cors_layer(&allow_origin);
     let public_cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods([Method::GET, Method::OPTIONS])
@@ -388,18 +560,13 @@ async fn main() -> anyhow::Result<()> {
         .layer(public_cors)
         .with_state(state.clone());
 
-    let internal_app = Router::new()
-        .route("/api/health", get(health))
-        .route("/api/status", get(get_status))
-        .route("/api/trans", get(get_trans))
-        .route("/api/corridors", get(get_corridors))
-        .route("/api/routes", get(get_routes))
-        .route("/api/route-corridor", get(get_route_corridor))
-        .route("/api/site-config", get(get_site_config))
+    let admin_app = Router::new()
         .route(
             "/api/admin/auth",
             post(admin_auth).layer(DefaultBodyLimit::max(64 * 1024)),
         )
+        .route("/api/admin/session", get(admin_session))
+        .route("/api/admin/logout", post(admin_logout))
         .route("/api/admin/state", get(admin_state))
         .route("/api/admin/menu-links", post(admin_set_menu_links))
         .route(
@@ -421,12 +588,32 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/admin/buses/:pref/:id", delete(admin_remove_bus))
         .route("/api/admin/reset/:pref", post(admin_reset_city))
         .layer(CompressionLayer::new())
+        .layer(admin_cors)
+        .with_state(state.clone());
+
+    let internal_app = Router::new()
+        .route("/api/health", get(health))
+        .route("/api/status", get(get_status))
+        .route("/api/trans", get(get_trans))
+        .route("/api/corridors", get(get_corridors))
+        .route("/api/routes", get(get_routes))
+        .route("/api/route-corridor", get(get_route_corridor))
+        .route("/api/network", get(get_network))
+        .route("/api/route-detail", get(get_route_detail))
+        .route("/api/stop-arrivals", get(get_stop_arrivals))
+        .route("/api/site-config", get(get_site_config))
+        .layer(CompressionLayer::new())
         .layer(socket_layer)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            guard_socketio,
+        ))
         .layer(cors)
         .with_state(state);
 
     let app = Router::new()
         .merge(public_app)
+        .merge(admin_app)
         .fallback_service(internal_app);
 
     let bind_addr = std::env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".into());
@@ -454,6 +641,31 @@ fn check_internal_rate(state: &AppState, headers: &HeaderMap, addr: SocketAddr) 
     None
 }
 
+async fn guard_socketio(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if req.uri().path().starts_with("/socket.io") {
+        if !state.allowed_origins.is_empty() {
+            if let Some(origin) = req.headers().get(header::ORIGIN) {
+                if !state.allowed_origins.iter().any(|allowed| allowed == origin) {
+                    return no_store_json(
+                        StatusCode::FORBIDDEN,
+                        serde_json::json!({ "error": "origin not allowed" }),
+                    );
+                }
+            }
+        }
+        if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>().copied() {
+            if let Some(resp) = check_internal_rate(&state, req.headers(), addr) {
+                return resp;
+            }
+        }
+    }
+    next.run(req).await
+}
+
 async fn get_status(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -465,6 +677,11 @@ async fn get_status(
     let now = socket_bridge::now_unix();
     let buses = state.live.counts(now);
     let upstream_connected = state.upstream_health.is_connected();
+    let jakarta_connected = state
+        .jakarta_health
+        .as_ref()
+        .map(|h| h.is_connected())
+        .unwrap_or(false);
     let last_event_age_s = state.upstream_health.last_event_age_s(now);
     let uptime_s = state.upstream_health.uptime_s();
     no_store_json(
@@ -472,6 +689,7 @@ async fn get_status(
         serde_json::json!({
             "ok": true,
             "upstream_connected": upstream_connected,
+            "jakarta_connected": jakarta_connected,
             "last_event_age_s": last_event_age_s,
             "buses": buses,
             "uptime_s": uptime_s,
@@ -686,7 +904,7 @@ struct PrefQuery {
 
 fn resolve_pref<'a>(requested: Option<&'a str>, default: &'a str) -> &'a str {
     match requested.map(str::trim) {
-        Some(p) if !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric()) => p,
+        Some(p) if socket_bridge::operator_offset(p).is_some() => p,
         _ => default,
     }
 }
@@ -854,6 +1072,9 @@ async fn fetch_raw_cached(state: &AppState, endpoint: &str, pref: &str) -> anyho
 }
 
 async fn fetch_corridors_merged(state: &AppState, pref: &str) -> anyhow::Result<Value> {
+    if pref == jakarta::JAKARTA_PREF {
+        return Ok(serde_json::json!({ "status": 1, "message": "Success", "data": [] }));
+    }
     let mut val = fetch_raw_cached(state, "getCorridor", pref).await?;
     let data = state.admin_store.snapshot().await;
     apply_corridor_overrides(&mut val, &data, pref);
@@ -861,10 +1082,178 @@ async fn fetch_corridors_merged(state: &AppState, pref: &str) -> anyhow::Result<
 }
 
 async fn fetch_routes_merged(state: &AppState, pref: &str) -> anyhow::Result<Value> {
+    if pref == jakarta::JAKARTA_PREF {
+        return Ok(serde_json::json!({ "status": 1, "message": "Success", "data": [] }));
+    }
     let mut val = fetch_raw_cached(state, "getRoutes", pref).await?;
     let data = state.admin_store.snapshot().await;
     apply_stop_overrides(&mut val, &data, pref);
     Ok(val)
+}
+
+#[derive(Deserialize)]
+struct NetworkQuery {
+    pref: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RouteDetailQuery {
+    pref: Option<String>,
+    code: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StopArrivalsQuery {
+    pref: Option<String>,
+    stop_id: Option<String>,
+}
+
+async fn get_network(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<NetworkQuery>,
+) -> Response {
+    if let Some(resp) = check_internal_rate(&state, &headers, addr) {
+        return resp;
+    }
+    if q.pref.as_deref().map(str::trim) != Some(jakarta::JAKARTA_PREF) {
+        return no_store_json(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "invalid city scope" }),
+        );
+    }
+    let Some(client) = state.jakarta.clone() else {
+        return no_store_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "error": "service unavailable" }),
+        );
+    };
+    let (bytes, ready, etag) = client.network_snapshot().await;
+    if !ready {
+        return json_bytes_response(bytes, "no-store");
+    }
+    let etag_val = HeaderValue::from_str(&etag)
+        .unwrap_or_else(|_| HeaderValue::from_static("\"mb-net-ready\""));
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|inm| {
+            inm.split(',')
+                .map(str::trim)
+                .any(|tag| tag == etag || tag.trim_start_matches("W/") == etag)
+        })
+    {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=300, stale-while-revalidate=600"),
+                ),
+                (header::ETAG, etag_val),
+                (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+            ],
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=300, stale-while-revalidate=600"),
+            ),
+            (header::ETAG, etag_val),
+            (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+async fn get_stop_arrivals(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<StopArrivalsQuery>,
+) -> Response {
+    if let Some(resp) = check_internal_rate(&state, &headers, addr) {
+        return resp;
+    }
+    if q.pref.as_deref().map(str::trim) != Some(jakarta::JAKARTA_PREF) {
+        return no_store_json(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "invalid city scope" }),
+        );
+    }
+    let id = q.stop_id.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+    if id.is_empty()
+        || id.len() > 48
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return no_store_json(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "invalid stop id" }),
+        );
+    }
+    let Some(client) = state.jakarta.clone() else {
+        return no_store_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "error": "service unavailable" }),
+        );
+    };
+    no_store_json(StatusCode::OK, client.stop_arrivals(&id).await)
+}
+
+async fn get_route_detail(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<RouteDetailQuery>,
+) -> Response {
+    if let Some(resp) = check_internal_rate(&state, &headers, addr) {
+        return resp;
+    }
+    if q.pref.as_deref().map(str::trim) != Some(jakarta::JAKARTA_PREF) {
+        return no_store_json(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "invalid city scope" }),
+        );
+    }
+    let id = q.code.as_deref().unwrap_or("").trim().to_uppercase();
+    if !jakarta::is_valid_tj_route_id(&id) {
+        return no_store_json(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "invalid route code" }),
+        );
+    }
+    let Some(client) = state.jakarta.clone() else {
+        return no_store_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "error": "service unavailable" }),
+        );
+    };
+    match client.fetch_route_detail(&id).await {
+        Ok(val) => {
+            let bytes = Bytes::from(serde_json::to_vec(&val).unwrap_or_default());
+            json_bytes_response(bytes, "public, max-age=300")
+        }
+        Err(e) if e.to_string().contains("route not found") => no_store_json(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "error": "route not found" }),
+        ),
+        Err(e) => {
+            tracing::warn!(%id, "route detail fetch failed: {e:#}");
+            no_store_json(
+                StatusCode::BAD_GATEWAY,
+                serde_json::json!({ "error": "upstream unavailable" }),
+            )
+        }
+    }
 }
 
 async fn invalidate_city_cache(state: &AppState, pref: &str) {
@@ -1830,40 +2219,118 @@ fn check_admin_accounts(
     matched
 }
 
+fn check_active_admin_user(state: &AppState, sub: &str) -> bool {
+    let accounts = current_admin_accounts(state);
+    accounts
+        .iter()
+        .any(|(user, _)| verify_secret(&Some(user.clone()), sub))
+}
+
+pub(crate) fn normalize_ip_key(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            format!(
+                "{:x}:{:x}:{:x}:{:x}::/64",
+                segs[0], segs[1], segs[2], segs[3]
+            )
+        }
+    }
+}
+
 pub(crate) fn client_ip_key(
     headers: &HeaderMap,
     peer: Option<IpAddr>,
     trust_proxy: bool,
 ) -> String {
     if trust_proxy {
-        if let Some(cf) = headers
-            .get("cf-connecting-ip")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return cf.to_string();
-        }
-        if let Some(xri) = headers
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return xri.to_string();
+        if let Some(cf) = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()) {
+            if let Ok(ip) = cf.trim().parse::<IpAddr>() {
+                return normalize_ip_key(ip);
+            }
         }
         if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
             if let Some(last) = xff.rsplit(',').next().map(str::trim).filter(|s| !s.is_empty()) {
-                return last.to_string();
+                if let Ok(ip) = last.parse::<IpAddr>() {
+                    return normalize_ip_key(ip);
+                }
             }
         }
     }
-    peer.map(|ip| ip.to_string())
+    peer.map(normalize_ip_key)
         .unwrap_or_else(|| "unknown".into())
 }
 
+fn extract_session_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = auth.trim();
+        if let Some(token) = trimmed.strip_prefix("Bearer ") {
+            let tok = token.trim();
+            if !tok.is_empty() {
+                return Some(tok.to_string());
+            }
+        }
+    }
+    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+        for part in cookie_hdr.split(';') {
+            let mut kv = part.trim().splitn(2, '=');
+            let k = kv.next().map(str::trim).unwrap_or("");
+            let v = kv.next().map(str::trim).unwrap_or("");
+            if k == ADMIN_SESSION_COOKIE && !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_https_request(headers: &HeaderMap, trust_proxy: bool) -> bool {
+    if trust_proxy
+        && headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
+    {
+        return true;
+    }
+    headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("https://"))
+}
+
+fn build_session_cookie(token: &str, max_age: u64, secure: bool) -> HeaderValue {
+    let raw = if secure {
+        format!(
+            "{ADMIN_SESSION_COOKIE}={token}; Path=/api/admin; HttpOnly; SameSite=None; Secure; Max-Age={max_age}"
+        )
+    } else {
+        format!(
+            "{ADMIN_SESSION_COOKIE}={token}; Path=/api/admin; HttpOnly; SameSite=Lax; Max-Age={max_age}"
+        )
+    };
+    HeaderValue::from_str(&raw).unwrap_or_else(|_| {
+        HeaderValue::from_static("manabus_admin=; Path=/api/admin; HttpOnly; Max-Age=0")
+    })
+}
+
+fn has_csrf_header(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| !v.trim().is_empty())
+        || headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim_start().starts_with("Bearer "))
+}
+
 fn require_admin(state: &AppState, headers: &HeaderMap, peer: Option<IpAddr>) -> Option<Response> {
-    let client_key = client_ip_key(headers, peer, state.trust_proxy);
+    let client_key = format!("ip:{}", client_ip_key(headers, peer, state.trust_proxy));
     let now = Instant::now();
     if state.admin_limiter.is_blocked(&client_key, now) {
         return Some(no_store_json(
@@ -1871,35 +2338,32 @@ fn require_admin(state: &AppState, headers: &HeaderMap, peer: Option<IpAddr>) ->
             serde_json::json!({ "error": "terlalu banyak percobaan gagal, coba lagi nanti" }),
         ));
     }
-    let accounts = current_admin_accounts(state);
-    if accounts.is_empty() {
+    if !has_csrf_header(headers) {
         return Some(no_store_json(
-            StatusCode::SERVICE_UNAVAILABLE,
-            serde_json::json!({ "error": "admin secret not configured" }),
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "error": "unauthorized" }),
         ));
     }
-    let Some(provided_user) = extract_username(headers) else {
+    let Some(token) = extract_session_token(headers) else {
+        return Some(no_store_json(
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "error": "unauthorized" }),
+        ));
+    };
+    let Some(claims) = state.admin_sessions.verify(&token) else {
         state.admin_limiter.record_failure(&client_key, now);
         return Some(no_store_json(
             StatusCode::UNAUTHORIZED,
             serde_json::json!({ "error": "unauthorized" }),
         ));
     };
-    let Some(provided_secret) = extract_secret(headers) else {
-        state.admin_limiter.record_failure(&client_key, now);
-        return Some(no_store_json(
-            StatusCode::UNAUTHORIZED,
-            serde_json::json!({ "error": "unauthorized" }),
-        ));
-    };
-    if !check_admin_accounts(&accounts, provided_user, provided_secret) {
-        state.admin_limiter.record_failure(&client_key, now);
+    if !check_active_admin_user(state, &claims.sub) {
+        state.admin_sessions.revoke(&token);
         return Some(no_store_json(
             StatusCode::UNAUTHORIZED,
             serde_json::json!({ "error": "unauthorized" }),
         ));
     }
-    state.admin_limiter.clear(&client_key);
     None
 }
 
@@ -1915,9 +2379,17 @@ async fn admin_auth(
     headers: HeaderMap,
     Json(payload): Json<AuthPayload>,
 ) -> Response {
-    let client_key = client_ip_key(&headers, Some(addr.ip()), state.trust_proxy);
+    let client_ip = client_ip_key(&headers, Some(addr.ip()), state.trust_proxy);
+    let ip_key = format!("ip:{client_ip}");
+    let username = payload.username.trim();
+    let user_norm = username.to_ascii_lowercase();
+    let user_key = (!user_norm.is_empty()).then(|| format!("ipuser:{client_ip}:{user_norm}"));
     let now = Instant::now();
-    if state.admin_limiter.is_blocked(&client_key, now) {
+    if state.admin_limiter.is_blocked(&ip_key, now)
+        || user_key
+            .as_deref()
+            .is_some_and(|uk| state.admin_limiter.is_blocked(uk, now))
+    {
         return no_store_json(
             StatusCode::TOO_MANY_REQUESTS,
             serde_json::json!({ "error": "terlalu banyak percobaan gagal, coba lagi nanti" }),
@@ -1930,16 +2402,110 @@ async fn admin_auth(
             serde_json::json!({ "error": "admin secret not configured" }),
         );
     }
-    if check_admin_accounts(&accounts, payload.username.trim(), payload.secret.trim()) {
-        state.admin_limiter.clear(&client_key);
-        no_store_json(StatusCode::OK, serde_json::json!({ "ok": true }))
+    if check_admin_accounts(&accounts, username, payload.secret.trim()) {
+        state.admin_limiter.clear(&ip_key);
+        if let Some(ref uk) = user_key {
+            state.admin_limiter.clear(uk);
+        }
+        let Ok(token) = state.admin_sessions.issue(username) else {
+            return no_store_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": "failed to issue session" }),
+            );
+        };
+        let cookie = build_session_cookie(
+            &token,
+            ADMIN_SESSION_TTL_SECS,
+            is_https_request(&headers, state.trust_proxy),
+        );
+        let mut resp = no_store_json(
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": true,
+                "username": username,
+                "token": token,
+                "expires_in": ADMIN_SESSION_TTL_SECS,
+            }),
+        );
+        resp.headers_mut().append(header::SET_COOKIE, cookie);
+        resp
     } else {
-        state.admin_limiter.record_failure(&client_key, now);
+        state.admin_limiter.record_failure(&ip_key, now);
+        if let Some(ref uk) = user_key {
+            state.admin_limiter.record_failure(uk, now);
+        }
         no_store_json(
             StatusCode::UNAUTHORIZED,
             serde_json::json!({ "error": "username atau password salah" }),
         )
     }
+}
+
+async fn admin_session(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let client_key = format!("ip:{}", client_ip_key(&headers, Some(addr.ip()), state.trust_proxy));
+    let now = Instant::now();
+    if state.admin_limiter.is_blocked(&client_key, now) {
+        return no_store_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            serde_json::json!({ "error": "terlalu banyak percobaan gagal, coba lagi nanti" }),
+        );
+    }
+    if !has_csrf_header(&headers) {
+        return no_store_json(
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "error": "unauthorized" }),
+        );
+    }
+    let Some(token) = extract_session_token(&headers) else {
+        return no_store_json(
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "error": "unauthorized" }),
+        );
+    };
+    let Some(claims) = state.admin_sessions.verify(&token) else {
+        state.admin_limiter.record_failure(&client_key, now);
+        return no_store_json(
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "error": "unauthorized" }),
+        );
+    };
+    if !check_active_admin_user(&state, &claims.sub) {
+        state.admin_sessions.revoke(&token);
+        return no_store_json(
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "error": "unauthorized" }),
+        );
+    }
+    no_store_json(
+        StatusCode::OK,
+        serde_json::json!({
+            "ok": true,
+            "username": claims.sub,
+        }),
+    )
+}
+
+async fn admin_logout(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !has_csrf_header(&headers) {
+        return no_store_json(
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "error": "unauthorized" }),
+        );
+    }
+    if let Some(token) = extract_session_token(&headers) {
+        state.admin_sessions.revoke(&token);
+    }
+    let cookie = build_session_cookie("", 0, is_https_request(&headers, state.trust_proxy));
+    let mut resp = no_store_json(StatusCode::OK, serde_json::json!({ "ok": true }));
+    resp.headers_mut().append(header::SET_COOKIE, cookie);
+    resp
 }
 
 async fn admin_state(
@@ -1952,12 +2518,25 @@ async fn admin_state(
         return resp;
     }
     let pref = resolve_pref(q.pref.as_deref(), &state.default_pref).to_string();
-    let (raw_corridors, raw_stops, overrides, menu_links) = tokio::join!(
-        fetch_raw_cached(&state, "getCorridor", &pref),
-        fetch_raw_cached(&state, "getRoutes", &pref),
-        state.admin_store.city_overrides(&pref),
-        state.admin_store.menu_links(),
-    );
+    let (raw_corridors, raw_stops, overrides, menu_links) = if pref == jakarta::JAKARTA_PREF {
+        let (overrides, menu_links) = tokio::join!(
+            state.admin_store.city_overrides(&pref),
+            state.admin_store.menu_links(),
+        );
+        (
+            Ok(serde_json::json!({ "data": [] })),
+            Ok(serde_json::json!({ "data": [] })),
+            overrides,
+            menu_links,
+        )
+    } else {
+        tokio::join!(
+            fetch_raw_cached(&state, "getCorridor", &pref),
+            fetch_raw_cached(&state, "getRoutes", &pref),
+            state.admin_store.city_overrides(&pref),
+            state.admin_store.menu_links(),
+        )
+    };
     let upstream_corridors = raw_corridors
         .ok()
         .and_then(|v| v.get("data").cloned())
@@ -2427,6 +3006,9 @@ fn to_live_bus(pref: &str, custom: &CustomBus) -> socket_bridge::Bus {
         next_halte: None,
         prev_halte: None,
         passengers: custom.passengers,
+        color: None,
+        route_name: None,
+        vehicle_type: None,
         fix_age_s: 0,
         stale: false,
         stopped_s: 0,
@@ -2552,17 +3134,19 @@ async fn admin_reset_city(
 #[cfg(test)]
 mod tests {
     use super::{
-        cache_insert, client_ip_key, is_fresh, is_stale, merge_bg_corridors_and_stops,
-        merge_da_corridors_and_stops, merge_jateng_corridors, merge_jateng_stops,
-        merge_sby_jtm_corridors, merge_sby_jtm_stops, parse_admin_accounts_from_map,
-        parse_cors_origins, parse_env_file, resolve_pref, rewrite_leg_stops_tagged,
+        cache_insert, client_ip_key, extract_session_token, is_fresh, is_https_request, is_stale,
+        merge_bg_corridors_and_stops, merge_da_corridors_and_stops, merge_jateng_corridors,
+        merge_jateng_stops, merge_sby_jtm_corridors, merge_sby_jtm_stops, normalize_ip_key,
+        parse_admin_accounts_from_map, parse_cors_origins, parse_env_file,
+        parse_explicit_cors_origins, resolve_pref, rewrite_leg_stops_tagged,
         rewrite_mirrored_jateng_leg_stops, rewrite_mirrored_jtm_leg_stops, AdminRateLimiter,
-        CachedEntry, ADMIN_MAX_FAILS, CACHE_FRESH_TTL, CACHE_STALE_TTL, MAX_CACHE_ENTRIES,
+        AdminSessionManager, CachedEntry, ADMIN_LIMITER_MAX_KEYS, ADMIN_MAX_FAILS,
+        CACHE_FRESH_TTL, CACHE_STALE_TTL, MAX_CACHE_ENTRIES,
     };
     use axum::body::Bytes;
-    use axum::http::{HeaderMap, HeaderValue};
+    use axum::http::{header, HeaderMap, HeaderValue};
     use std::collections::HashMap;
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -2570,6 +3154,8 @@ mod tests {
         assert_eq!(resolve_pref(None, "3501"), "3501");
         assert_eq!(resolve_pref(Some("1"), "3501"), "1");
         assert_eq!(resolve_pref(Some(" 3501 "), "1"), "3501");
+        assert_eq!(resolve_pref(Some("3101"), "3501"), "3101");
+        assert_eq!(resolve_pref(Some("bogus"), "3501"), "3501");
         assert_eq!(resolve_pref(Some(""), "3501"), "3501");
         assert_eq!(resolve_pref(Some("   "), "3501"), "3501");
         assert_eq!(resolve_pref(Some("1&x=2"), "3501"), "3501");
@@ -2681,12 +3267,71 @@ mod tests {
             "x-forwarded-for",
             HeaderValue::from_static("1.2.3.4, 203.0.113.5"),
         );
+        headers.insert("x-real-ip", HeaderValue::from_static("203.0.113.8"));
         assert_eq!(client_ip_key(&headers, peer, false), "198.51.100.9");
         assert_eq!(client_ip_key(&headers, peer, true), "203.0.113.5");
-        headers.insert("x-real-ip", HeaderValue::from_static("203.0.113.8"));
-        assert_eq!(client_ip_key(&headers, peer, true), "203.0.113.8");
         headers.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.12"));
         assert_eq!(client_ip_key(&headers, peer, true), "203.0.113.12");
+        headers.remove("cf-connecting-ip");
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("not-an-ip"),
+        );
+        assert_eq!(client_ip_key(&headers, peer, true), "198.51.100.9");
+
+        let v6_a = IpAddr::V6("2001:db8:abcd:0012::1".parse::<Ipv6Addr>().unwrap());
+        let v6_b = IpAddr::V6("2001:db8:abcd:0012:ffff::99".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(normalize_ip_key(v6_a), normalize_ip_key(v6_b));
+        assert_eq!(normalize_ip_key(v6_a), "2001:db8:abcd:12::/64");
+    }
+
+    #[test]
+    fn is_https_request_respects_trust_proxy_flag() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert!(!is_https_request(&headers, false));
+        assert!(is_https_request(&headers, true));
+
+        let mut orig_headers = HeaderMap::new();
+        orig_headers.insert(header::ORIGIN, HeaderValue::from_static("https://manabus-tracker.pages.dev"));
+        assert!(is_https_request(&orig_headers, false));
+    }
+
+    #[test]
+    fn admin_limiter_evicts_unblocked_before_blocked() {
+        let limiter = AdminRateLimiter::new();
+        let now = Instant::now();
+        for _ in 0..ADMIN_MAX_FAILS {
+            limiter.record_failure("attacker", now);
+        }
+        for i in 0..ADMIN_LIMITER_MAX_KEYS {
+            limiter.record_failure(&format!("noise-{i}"), now + Duration::from_secs(1));
+        }
+        assert!(limiter.is_blocked("attacker", now + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn admin_cors_filters_wildcards_and_sessions_verify_and_revoke() {
+        let origins = parse_explicit_cors_origins("*, https://manabus-tracker.pages.dev , * , http://localhost:5173");
+        assert_eq!(origins.len(), 2);
+        assert_eq!(origins[0], "https://manabus-tracker.pages.dev");
+        assert_eq!(origins[1], "http://localhost:5173");
+        assert!(parse_explicit_cors_origins("*").is_empty());
+
+        let mgr = AdminSessionManager::with_key(b"test-signing-key-32-bytes-long!!".to_vec());
+        let tok = mgr.issue("keju").unwrap();
+        let claims = mgr.verify(&tok).expect("valid token");
+        assert_eq!(claims.sub, "keju");
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            axum::http::header::COOKIE,
+            HeaderValue::from_str(&format!("manabus_admin={tok}")).unwrap(),
+        );
+        assert_eq!(extract_session_token(&hdrs).as_deref(), Some(tok.as_str()));
+
+        mgr.revoke(&tok);
+        assert!(mgr.verify(&tok).is_none());
     }
 
     #[test]

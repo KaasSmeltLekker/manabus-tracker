@@ -35,6 +35,9 @@ export interface Bus {
   passengers: number | null;
   fix_age_s: number;
   stale: boolean;
+  route_name?: string | null;
+  vehicle_type?: string | null;
+  color?: string | null;
   stopped_s?: number;
   receivedAt: number;
 }
@@ -81,6 +84,7 @@ export interface BusStop {
   color: string;
   toward: string;
   bold?: boolean;
+  isHalte?: boolean;
 }
 
 export interface RawStop {
@@ -149,7 +153,7 @@ export interface Operator {
   label: string;
   name: string;
   center: [number, number];
-  source: "brt" | "temanbus";
+  source: "brt" | "temanbus" | "transjakarta";
   region: RegionId;
   accent: string;
   accentHover: string;
@@ -158,6 +162,7 @@ export interface Operator {
 }
 
 export type TargetCityId =
+  | "jakarta"
   | "surabaya"
   | "yogyakarta"
   | "bandung"
@@ -210,6 +215,20 @@ export interface StopArrival {
 }
 
 export const OPERATORS: Operator[] = [
+  {
+    pref: "3101",
+    city: "jakarta",
+    shortCode: "B",
+    label: "DKI Jakarta",
+    name: "Transjakarta",
+    center: [-6.2088, 106.8456],
+    source: "transjakarta",
+    region: "jawa-bali",
+    accent: "#00609C",
+    accentHover: "#0370B5",
+    accentFg: "#ffffff",
+    ringBg: "rgba(0, 96, 156, 0.22)",
+  },
   {
     pref: "3501",
     city: "surabaya",
@@ -883,9 +902,9 @@ export function formatOperatingHours(raw?: string | null): string | null {
 }
 
 export function normalizeColor(raw?: string): string | null {
-  const s = raw?.replace(/["'<>]/g, "").trim();
-  if (!s) return null;
-  return /^[0-9a-f]{3,8}$/i.test(s) ? `#${s}` : s;
+  const s = raw?.trim().replace(/^#/, "");
+  if (!s || !/^(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(s)) return null;
+  return `#${s}`;
 }
 
 export function contrastText(color: string): string {

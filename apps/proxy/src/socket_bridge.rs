@@ -8,7 +8,7 @@ use socketioxide::{
     SocketIo,
 };
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -35,6 +35,7 @@ const OPERATORS: &[(&str, i64)] = &[
     ("70", 7 * 3600),
     ("71", 8 * 3600),
     ("100", 8 * 3600),
+    ("3101", 7 * 3600),
     ("3501", 7 * 3600),
     ("3502", 7 * 3600),
 ];
@@ -60,6 +61,12 @@ pub struct Bus {
     pub next_halte: Option<String>,
     pub prev_halte: Option<String>,
     pub passengers: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vehicle_type: Option<String>,
     pub fix_age_s: i64,
     pub stale: bool,
     pub stopped_s: i64,
@@ -94,6 +101,12 @@ pub(crate) struct RawBus {
     pub(crate) new_shel_t: Option<String>,
     #[serde(default)]
     pub(crate) old_shel_t: Option<String>,
+    #[serde(default)]
+    pub(crate) color: Option<String>,
+    #[serde(default)]
+    pub(crate) route_name: Option<String>,
+    #[serde(default)]
+    pub(crate) vehicle_type: Option<String>,
 }
 
 pub(crate) fn de_num<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
@@ -109,6 +122,7 @@ struct Entry {
     fix_unix: i64,
     stopped_since: Option<i64>,
     dedupe_key: String,
+    is_custom: bool,
 }
 
 #[derive(Clone)]
@@ -183,6 +197,22 @@ impl LiveCache {
         out
     }
 
+    pub fn counts_public(&self, now: i64) -> HashMap<String, usize> {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = HashMap::new();
+        for &(pref, _) in OPERATORS {
+            let count = match map.get_mut(pref) {
+                Some(buses) => {
+                    buses.retain(|_, e| now - e.fix_unix <= DROP_AFTER_S);
+                    buses.values().filter(|e| !e.is_custom).count()
+                }
+                None => 0,
+            };
+            out.insert(pref.to_string(), count);
+        }
+        out
+    }
+
     pub fn snapshot(&self, pref: &str, now: i64) -> Vec<Bus> {
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let Some(buses) = map.get_mut(pref) else {
@@ -191,6 +221,19 @@ impl LiveCache {
         buses.retain(|_, e| now - e.fix_unix <= DROP_AFTER_S);
         buses
             .values()
+            .map(|e| with_age(e.bus.clone(), e.fix_unix, e.stopped_since, now))
+            .collect()
+    }
+
+    pub fn snapshot_public(&self, pref: &str, now: i64) -> Vec<Bus> {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(buses) = map.get_mut(pref) else {
+            return Vec::new();
+        };
+        buses.retain(|_, e| now - e.fix_unix <= DROP_AFTER_S);
+        buses
+            .values()
+            .filter(|e| !e.is_custom)
             .map(|e| with_age(e.bus.clone(), e.fix_unix, e.stopped_since, now))
             .collect()
     }
@@ -226,6 +269,9 @@ impl LiveCache {
             next_halte: raw.new_shel_t,
             prev_halte: raw.old_shel_t,
             passengers: raw.passenger.map(|p| p.max(0.0) as u32),
+            color: raw.color,
+            route_name: raw.route_name,
+            vehicle_type: raw.vehicle_type,
             fix_age_s: 0,
             stale: false,
             stopped_s: 0,
@@ -255,6 +301,7 @@ impl LiveCache {
                 fix_unix,
                 stopped_since,
                 dedupe_key,
+                is_custom: false,
             },
         );
         Some(with_age(bus, fix_unix, stopped_since, now))
@@ -271,6 +318,16 @@ impl LiveCache {
         };
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let buses = map.entry(bus.pref.clone()).or_default();
+        if let Some(existing) = buses.get(&bus.id) {
+            if !existing.is_custom {
+                return with_age(
+                    existing.bus.clone(),
+                    existing.fix_unix,
+                    existing.stopped_since,
+                    now,
+                );
+            }
+        }
         buses.insert(
             bus.id.clone(),
             Entry {
@@ -278,6 +335,7 @@ impl LiveCache {
                 fix_unix: now,
                 stopped_since,
                 dedupe_key: String::from("custom"),
+                is_custom: true,
             },
         );
         bus
@@ -286,6 +344,9 @@ impl LiveCache {
     pub fn remove_custom(&self, pref: &str, id: &str) -> Option<Bus> {
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let buses = map.get_mut(pref)?;
+        if !buses.get(id).is_some_and(|e| e.is_custom) {
+            return None;
+        }
         let mut entry = buses.remove(id)?;
         entry.bus.fix_age_s = DROP_AFTER_S + 10;
         entry.bus.stale = true;
@@ -416,6 +477,12 @@ pub fn broadcast_bus(io: &SocketIo, bus: &Bus) {
     let _ = io.to(room(&bus.pref)).emit("bus", bus);
 }
 
+pub(crate) fn broadcast_buses_batch(io: &SocketIo, pref: &str, buses: Vec<Bus>) {
+    if !buses.is_empty() {
+        let _ = io.to(room(pref)).emit("buses_batch", &[buses]);
+    }
+}
+
 fn approx_moved_m(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
     let cos_lat = ((lat1 + lat2) * 0.5).to_radians().cos();
     (lat2 - lat1).hypot((lng2 - lng1) * cos_lat) * 111_320.0
@@ -471,10 +538,29 @@ enum SubscribeMsg {
     Obj { pref: String },
 }
 
+const MAX_TOTAL_SOCKETS: usize = 2000;
+
 pub fn register_namespace(io: &SocketIo, cache: LiveCache) {
+    let active_sockets = Arc::new(AtomicUsize::new(0));
     io.ns("/", move |s: SocketRef| {
+        if active_sockets.fetch_add(1, Ordering::AcqRel) >= MAX_TOTAL_SOCKETS {
+            active_sockets.fetch_sub(1, Ordering::AcqRel);
+            tracing::warn!(sid = %s.id, "socket capacity reached, disconnecting");
+            let _ = s.disconnect();
+            return;
+        }
+        let active_on_drop = active_sockets.clone();
+        let decremented = Arc::new(AtomicBool::new(false));
+        let decremented_on_disc = decremented.clone();
+        s.on_disconnect(move |_: SocketRef| {
+            if !decremented_on_disc.swap(true, Ordering::AcqRel) {
+                active_on_drop.fetch_sub(1, Ordering::AcqRel);
+            }
+        });
         tracing::debug!(sid = %s.id, "browser connected");
         let cache = cache.clone();
+        let last_sub: Arc<Mutex<(Option<String>, Option<Instant>)>> =
+            Arc::new(Mutex::new((None, None)));
         s.on("subscribe", move |s: SocketRef, Data::<SubscribeMsg>(msg)| {
             let pref = match msg {
                 SubscribeMsg::Bare(p) | SubscribeMsg::Obj { pref: p } => p,
@@ -482,6 +568,19 @@ pub fn register_namespace(io: &SocketIo, cache: LiveCache) {
             if operator_offset(&pref).is_none() {
                 tracing::debug!(%pref, "rejecting unknown pref");
                 return;
+            }
+            let now = Instant::now();
+            if let Ok(mut guard) = last_sub.lock() {
+                if let Some(prev_at) = guard.1 {
+                    let elapsed = now.duration_since(prev_at);
+                    if elapsed < Duration::from_millis(300)
+                        || (guard.0.as_deref() == Some(pref.as_str())
+                            && elapsed < Duration::from_secs(2))
+                    {
+                        return;
+                    }
+                }
+                *guard = (Some(pref.clone()), Some(now));
             }
             let _ = s.leave_all();
             let _ = s.join(room(&pref));
@@ -810,5 +909,38 @@ mod tests {
         assert!(cache.ingest_mirrored_jateng("3", &moved, now + 10).is_none());
         assert_eq!(cache.snapshot("0", now + 10).len(), 2);
         assert_eq!(cache.snapshot("3", now + 10).len(), 7);
+    }
+
+    #[test]
+    fn public_snapshot_excludes_custom_and_preserves_live_telemetry() {
+        let cache = LiveCache::default();
+        let now = 1_795_092_081;
+
+        let mut live_bus = sample();
+        live_bus.id = "sb-101".into();
+        live_bus.dt_server = Some("2026-11-19 19:41:19".into());
+        let ingested = cache.ingest("1", live_bus, now).expect("valid live bus");
+        assert_eq!(ingested.id, "sb-101");
+
+        // Trying to overwrite a live bus with upsert_custom keeps the real telemetry
+        let mut hijack = ingested.clone();
+        hijack.lat = 0.5;
+        let kept = cache.upsert_custom(hijack, now + 1);
+        assert!((kept.lat - ingested.lat).abs() < 1e-6);
+
+        let mut fake = ingested.clone();
+        fake.id = "fake-999".into();
+        cache.upsert_custom(fake, now + 1);
+
+        assert_eq!(cache.snapshot("1", now + 2).len(), 2);
+        let public_buses = cache.snapshot_public("1", now + 2);
+        assert_eq!(public_buses.len(), 1);
+        assert_eq!(public_buses[0].id, "sb-101");
+        assert_eq!(cache.counts_public(now + 2).get("1"), Some(&1));
+
+        // remove_custom must ignore live telemetry
+        assert!(cache.remove_custom("1", "sb-101").is_none());
+        assert!(cache.remove_custom("1", "fake-999").is_some());
+        assert_eq!(cache.snapshot("1", now + 3).len(), 1);
     }
 }

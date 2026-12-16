@@ -1,11 +1,11 @@
-use axum::http::HeaderMap;
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 static NEXT_CUSTOM_STOP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -202,10 +202,12 @@ impl GistConfig {
             None => return Ok(None),
             Some(GistContent::Inline(text)) => text,
             Some(GistContent::RawUrl(url)) => {
-                let raw_resp = self
+                if !url.starts_with("https://gist.githubusercontent.com/") {
+                    anyhow::bail!("GitHub Gist raw URL had unexpected origin");
+                }
+                let mut raw_resp = self
                     .http
-                    .get(url)
-                    .bearer_auth(&self.token)
+                    .get(&url)
                     .header("User-Agent", "manabus-proxy")
                     .send()
                     .await?;
@@ -213,7 +215,20 @@ impl GistConfig {
                 if !raw_status.is_success() {
                     anyhow::bail!("GitHub Gist raw download failed with status {raw_status}");
                 }
-                raw_resp.text().await?
+                const MAX_GIST_BYTES: usize = 16 * 1024 * 1024;
+                if let Some(len) = raw_resp.content_length() {
+                    if len > MAX_GIST_BYTES as u64 {
+                        anyhow::bail!("GitHub Gist raw payload exceeded 16 MiB limit");
+                    }
+                }
+                let mut raw_bytes = Vec::new();
+                while let Some(chunk) = raw_resp.chunk().await? {
+                    if raw_bytes.len().saturating_add(chunk.len()) > MAX_GIST_BYTES {
+                        anyhow::bail!("GitHub Gist raw payload exceeded 16 MiB limit");
+                    }
+                    raw_bytes.extend_from_slice(&chunk);
+                }
+                String::from_utf8(raw_bytes)?
             }
         };
         if raw.trim().is_empty() {
@@ -251,6 +266,7 @@ pub struct AdminStore {
     path: PathBuf,
     gist: Option<GistConfig>,
     data: RwLock<AdminData>,
+    save_lock: Mutex<()>,
 }
 
 impl AdminStore {
@@ -269,6 +285,7 @@ impl AdminStore {
                         path,
                         gist,
                         data: RwLock::new(remote),
+                        save_lock: Mutex::new(()),
                     };
                 }
                 Ok(None) => {
@@ -292,6 +309,7 @@ impl AdminStore {
             path,
             gist,
             data: RwLock::new(parsed),
+            save_lock: Mutex::new(()),
         }
     }
 
@@ -304,25 +322,44 @@ impl AdminStore {
         guard.cities.get(pref).cloned().unwrap_or_default()
     }
 
-    async fn persist_local(path: &PathBuf, data: &AdminData) -> anyhow::Result<String> {
+    async fn persist_local_str(path: &PathBuf, body: &str) -> anyhow::Result<()> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 tokio::fs::create_dir_all(parent).await?;
             }
         }
-        let body = serde_json::to_string_pretty(data)?;
         let tmp = PathBuf::from(format!("{}.tmp", path.display()));
         tokio::fs::write(&tmp, body.as_bytes()).await?;
         tokio::fs::rename(&tmp, path).await?;
+        Ok(())
+    }
+
+    async fn persist_local(path: &PathBuf, data: &AdminData) -> anyhow::Result<String> {
+        let body = serde_json::to_string_pretty(data)?;
+        Self::persist_local_str(path, &body).await?;
         Ok(body)
     }
 
-    async fn persist(&self, data: &AdminData) -> anyhow::Result<()> {
-        let body = Self::persist_local(&self.path, data).await?;
+    async fn mutate_and_persist<T, F>(&self, f: F) -> anyhow::Result<T>
+    where
+        F: FnOnce(&mut AdminData) -> anyhow::Result<T>,
+    {
+        let _save_guard = self.save_lock.lock().await;
+        let mut candidate = {
+            let guard = self.data.read().await;
+            guard.clone()
+        };
+        let result = f(&mut candidate)?;
+        let body = serde_json::to_string_pretty(&candidate)?;
         if let Some(gist) = &self.gist {
             gist.save(&body).await?;
         }
-        Ok(())
+        Self::persist_local_str(&self.path, &body).await?;
+        {
+            let mut guard = self.data.write().await;
+            *guard = candidate;
+        }
+        Ok(result)
     }
 
     pub async fn upsert_corridor(
@@ -381,56 +418,57 @@ impl AdminStore {
             .map(String::from);
         corridor.group = corridor.group.map(|g| g.trim().to_string());
 
-        let mut guard = self.data.write().await;
-        let city = guard.cities.entry(pref.to_string()).or_default();
-        if let Some(ref g) = corridor.group {
-            if !g.is_empty()
-                && !is_builtin_group(pref, g)
-                && !city
-                    .corridor_groups
-                    .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(g))
-            {
-                city.corridor_groups.push(g.clone());
+        let pref_owned = pref.to_string();
+        self.mutate_and_persist(move |data| {
+            let city = data.cities.entry(pref_owned).or_default();
+            if let Some(ref g) = corridor.group {
+                if !g.is_empty()
+                    && !is_builtin_group(pref, g)
+                    && !city
+                        .corridor_groups
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(g))
+                {
+                    city.corridor_groups.push(g.clone());
+                }
             }
-        }
-        city.removed_corridors
-            .retain(|c| norm_code(c) != key && src_norm.as_deref() != Some(norm_code(c).as_str()));
-        let existing_pos = city.added_corridors.iter().position(|c| {
-            let ck = norm_code(&c.kor);
-            let cs = c.source_kor.as_deref().map(norm_code);
-            if let Some(src) = &src_norm {
-                cs.as_deref() == Some(src.as_str()) || (cs.is_none() && ck == *src)
+            city.removed_corridors
+                .retain(|c| norm_code(c) != key && src_norm.as_deref() != Some(norm_code(c).as_str()));
+            let existing_pos = city.added_corridors.iter().position(|c| {
+                let ck = norm_code(&c.kor);
+                let cs = c.source_kor.as_deref().map(norm_code);
+                if let Some(src) = &src_norm {
+                    cs.as_deref() == Some(src.as_str()) || (cs.is_none() && ck == *src)
+                } else {
+                    (!corridor.id.is_empty() && c.id == corridor.id)
+                        || (cs.is_none() && ck == key)
+                }
+            });
+            if let Some(pos) = existing_pos {
+                city.added_corridors[pos] = corridor;
             } else {
-                (!corridor.id.is_empty() && c.id == corridor.id)
-                    || (cs.is_none() && ck == key)
+                city.added_corridors.push(corridor);
             }
-        });
-        if let Some(pos) = existing_pos {
-            city.added_corridors[pos] = corridor;
-        } else {
-            city.added_corridors.push(corridor);
-        }
-        if let Some(src) = src_norm {
-            if src != key {
-                let colliding = city
-                    .added_corridors
-                    .iter()
-                    .filter(|c| norm_code(&c.kor) == key)
-                    .count()
-                    > 1;
-                if !colliding {
-                    for item in &mut city.corridor_order {
-                        if norm_code(item) == src {
-                            *item = key.clone();
+            if let Some(src) = src_norm {
+                if src != key {
+                    let colliding = city
+                        .added_corridors
+                        .iter()
+                        .filter(|c| norm_code(&c.kor) == key)
+                        .count()
+                        > 1;
+                    if !colliding {
+                        for item in &mut city.corridor_order {
+                            if norm_code(item) == src {
+                                *item = key.clone();
+                            }
                         }
                     }
                 }
             }
-        }
-        let updated = city.clone();
-        self.persist(&guard).await?;
-        Ok(updated)
+            Ok(city.clone())
+        })
+        .await
     }
 
     pub async fn set_corridor_order(
@@ -446,12 +484,13 @@ impl AdminStore {
                 cleaned.push(key);
             }
         }
-        let mut guard = self.data.write().await;
-        let city = guard.cities.entry(pref.to_string()).or_default();
-        city.corridor_order = cleaned;
-        let updated = city.clone();
-        self.persist(&guard).await?;
-        Ok(updated)
+        let pref_owned = pref.to_string();
+        self.mutate_and_persist(move |data| {
+            let city = data.cities.entry(pref_owned).or_default();
+            city.corridor_order = cleaned;
+            Ok(city.clone())
+        })
+        .await
     }
 
     pub async fn set_corridor_groups(
@@ -470,12 +509,13 @@ impl AdminStore {
             }
             cleaned.push(name);
         }
-        let mut guard = self.data.write().await;
-        let city = guard.cities.entry(pref.to_string()).or_default();
-        city.corridor_groups = cleaned;
-        let updated = city.clone();
-        self.persist(&guard).await?;
-        Ok(updated)
+        let pref_owned = pref.to_string();
+        self.mutate_and_persist(move |data| {
+            let city = data.cities.entry(pref_owned).or_default();
+            city.corridor_groups = cleaned;
+            Ok(city.clone())
+        })
+        .await
     }
 
     pub async fn set_leg_stop_order(
@@ -496,16 +536,17 @@ impl AdminStore {
             .filter(|s| !s.is_empty())
             .collect();
         let leg_key = format!("{code_key}|{dir_key}");
-        let mut guard = self.data.write().await;
-        let city = guard.cities.entry(pref.to_string()).or_default();
-        if cleaned.is_empty() {
-            city.leg_stop_orders.remove(&leg_key);
-        } else {
-            city.leg_stop_orders.insert(leg_key, cleaned);
-        }
-        let updated = city.clone();
-        self.persist(&guard).await?;
-        Ok(updated)
+        let pref_owned = pref.to_string();
+        self.mutate_and_persist(move |data| {
+            let city = data.cities.entry(pref_owned).or_default();
+            if cleaned.is_empty() {
+                city.leg_stop_orders.remove(&leg_key);
+            } else {
+                city.leg_stop_orders.insert(leg_key, cleaned);
+            }
+            Ok(city.clone())
+        })
+        .await
     }
 
     pub async fn set_corridor_termini(
@@ -518,27 +559,28 @@ impl AdminStore {
         if code_key.is_empty() {
             anyhow::bail!("valid corridor code is required");
         }
-        let mut guard = self.data.write().await;
-        let city = guard.cities.entry(pref.to_string()).or_default();
-        match stop_ids {
-            None => {
-                city.corridor_termini.remove(&code_key);
-            }
-            Some(ids) => {
-                let mut seen = HashSet::new();
-                let mut cleaned = Vec::with_capacity(ids.len());
-                for raw in ids {
-                    let s = raw.trim().to_string();
-                    if !s.is_empty() && seen.insert(s.clone()) {
-                        cleaned.push(s);
-                    }
+        let pref_owned = pref.to_string();
+        self.mutate_and_persist(move |data| {
+            let city = data.cities.entry(pref_owned).or_default();
+            match stop_ids {
+                None => {
+                    city.corridor_termini.remove(&code_key);
                 }
-                city.corridor_termini.insert(code_key, cleaned);
+                Some(ids) => {
+                    let mut seen = HashSet::new();
+                    let mut cleaned = Vec::with_capacity(ids.len());
+                    for raw in ids {
+                        let s = raw.trim().to_string();
+                        if !s.is_empty() && seen.insert(s.clone()) {
+                            cleaned.push(s);
+                        }
+                    }
+                    city.corridor_termini.insert(code_key, cleaned);
+                }
             }
-        }
-        let updated = city.clone();
-        self.persist(&guard).await?;
-        Ok(updated)
+            Ok(city.clone())
+        })
+        .await
     }
 
     pub async fn set_stop_bold(
@@ -551,15 +593,16 @@ impl AdminStore {
         if id.is_empty() {
             anyhow::bail!("sh_id is required");
         }
-        let mut guard = self.data.write().await;
-        let city = guard.cities.entry(pref.to_string()).or_default();
-        city.bold_stops.retain(|x| x != &id);
-        if bold {
-            city.bold_stops.push(id);
-        }
-        let updated = city.clone();
-        self.persist(&guard).await?;
-        Ok(updated)
+        let pref_owned = pref.to_string();
+        self.mutate_and_persist(move |data| {
+            let city = data.cities.entry(pref_owned).or_default();
+            city.bold_stops.retain(|x| x != &id);
+            if bold {
+                city.bold_stops.push(id);
+            }
+            Ok(city.clone())
+        })
+        .await
     }
 
     pub async fn remove_corridor(
@@ -572,50 +615,51 @@ impl AdminStore {
         if key.is_empty() {
             anyhow::bail!("code is required");
         }
-        let mut guard = self.data.write().await;
-        let city = guard.cities.entry(pref.to_string()).or_default();
-        let mut orig_source: Option<String> = None;
-        let before = city.added_corridors.len();
-        let has_source_match = city.added_corridors.iter().any(|c| {
-            c.source_kor
-                .as_deref()
-                .map(norm_code)
-                .as_deref()
-                == Some(key.as_str())
-        });
-        city.added_corridors.retain(|c| {
-            let cs = c.source_kor.as_deref().map(norm_code);
-            let matches = if has_source_match {
-                cs.as_deref() == Some(key.as_str())
-            } else {
-                norm_code(&c.kor) == key
-            };
-            if matches {
-                if let Some(src) = &c.source_kor {
-                    orig_source = Some(norm_code(src));
+        let pref_owned = pref.to_string();
+        self.mutate_and_persist(move |data| {
+            let city = data.cities.entry(pref_owned).or_default();
+            let mut orig_source: Option<String> = None;
+            let before = city.added_corridors.len();
+            let has_source_match = city.added_corridors.iter().any(|c| {
+                c.source_kor
+                    .as_deref()
+                    .map(norm_code)
+                    .as_deref()
+                    == Some(key.as_str())
+            });
+            city.added_corridors.retain(|c| {
+                let cs = c.source_kor.as_deref().map(norm_code);
+                let matches = if has_source_match {
+                    cs.as_deref() == Some(key.as_str())
+                } else {
+                    norm_code(&c.kor) == key
+                };
+                if matches {
+                    if let Some(src) = &c.source_kor {
+                        orig_source = Some(norm_code(src));
+                    }
+                    false
+                } else {
+                    true
                 }
-                false
-            } else {
-                true
+            });
+            let removed_custom = city.added_corridors.len() < before;
+            let target_hide = orig_source.unwrap_or_else(|| key.clone());
+            if (hide_upstream || !removed_custom)
+                && !city
+                    .removed_corridors
+                    .iter()
+                    .any(|c| norm_code(c) == target_hide)
+            {
+                city.removed_corridors.push(target_hide.clone());
             }
-        });
-        let removed_custom = city.added_corridors.len() < before;
-        let target_hide = orig_source.unwrap_or_else(|| key.clone());
-        if (hide_upstream || !removed_custom)
-            && !city
-                .removed_corridors
-                .iter()
-                .any(|c| norm_code(c) == target_hide)
-        {
-            city.removed_corridors.push(target_hide.clone());
-        }
-        if hide_upstream || !removed_custom {
-            city.corridor_order
-                .retain(|c| norm_code(c) != target_hide && (has_source_match || norm_code(c) != key));
-        }
-        let updated = city.clone();
-        self.persist(&guard).await?;
-        Ok(updated)
+            if hide_upstream || !removed_custom {
+                city.corridor_order
+                    .retain(|c| norm_code(c) != target_hide && (has_source_match || norm_code(c) != key));
+            }
+            Ok(city.clone())
+        })
+        .await
     }
 
     pub async fn restore_corridor(
@@ -624,12 +668,13 @@ impl AdminStore {
         code: &str,
     ) -> anyhow::Result<CityOverrides> {
         let key = norm_code(code);
-        let mut guard = self.data.write().await;
-        let city = guard.cities.entry(pref.to_string()).or_default();
-        city.removed_corridors.retain(|c| norm_code(c) != key);
-        let updated = city.clone();
-        self.persist(&guard).await?;
-        Ok(updated)
+        let pref_owned = pref.to_string();
+        self.mutate_and_persist(move |data| {
+            let city = data.cities.entry(pref_owned).or_default();
+            city.removed_corridors.retain(|c| norm_code(c) != key);
+            Ok(city.clone())
+        })
+        .await
     }
 
     pub async fn upsert_stop(
@@ -697,21 +742,22 @@ impl AdminStore {
         stop.color_koridor = final_colors.join("|");
         stop.toward = stop.toward.trim().to_string();
 
-        let mut guard = self.data.write().await;
-        let city = guard.cities.entry(pref.to_string()).or_default();
-        city.removed_stops.retain(|id| id != &stop.sh_id);
-        if let Some(pos) = city
-            .added_stops
-            .iter()
-            .position(|s| s.sh_id == stop.sh_id)
-        {
-            city.added_stops[pos] = stop;
-        } else {
-            city.added_stops.push(stop);
-        }
-        let updated = city.clone();
-        self.persist(&guard).await?;
-        Ok(updated)
+        let pref_owned = pref.to_string();
+        self.mutate_and_persist(move |data| {
+            let city = data.cities.entry(pref_owned).or_default();
+            city.removed_stops.retain(|id| id != &stop.sh_id);
+            if let Some(pos) = city
+                .added_stops
+                .iter()
+                .position(|s| s.sh_id == stop.sh_id)
+            {
+                city.added_stops[pos] = stop;
+            } else {
+                city.added_stops.push(stop);
+            }
+            Ok(city.clone())
+        })
+        .await
     }
 
     pub async fn remove_stop(
@@ -724,27 +770,29 @@ impl AdminStore {
         if target.is_empty() {
             anyhow::bail!("stop id is required");
         }
-        let mut guard = self.data.write().await;
-        let city = guard.cities.entry(pref.to_string()).or_default();
-        let before = city.added_stops.len();
-        city.added_stops.retain(|s| s.sh_id != target);
-        let removed_custom = city.added_stops.len() < before;
-        if (hide_upstream || !removed_custom) && !city.removed_stops.iter().any(|s| s == &target) {
-            city.removed_stops.push(target);
-        }
-        let updated = city.clone();
-        self.persist(&guard).await?;
-        Ok(updated)
+        let pref_owned = pref.to_string();
+        self.mutate_and_persist(move |data| {
+            let city = data.cities.entry(pref_owned).or_default();
+            let before = city.added_stops.len();
+            city.added_stops.retain(|s| s.sh_id != target);
+            let removed_custom = city.added_stops.len() < before;
+            if (hide_upstream || !removed_custom) && !city.removed_stops.iter().any(|s| s == &target) {
+                city.removed_stops.push(target);
+            }
+            Ok(city.clone())
+        })
+        .await
     }
 
     pub async fn restore_stop(&self, pref: &str, id: &str) -> anyhow::Result<CityOverrides> {
-        let target = id.trim();
-        let mut guard = self.data.write().await;
-        let city = guard.cities.entry(pref.to_string()).or_default();
-        city.removed_stops.retain(|s| s != target);
-        let updated = city.clone();
-        self.persist(&guard).await?;
-        Ok(updated)
+        let target = id.trim().to_string();
+        let pref_owned = pref.to_string();
+        self.mutate_and_persist(move |data| {
+            let city = data.cities.entry(pref_owned).or_default();
+            city.removed_stops.retain(|s| s != &target);
+            Ok(city.clone())
+        })
+        .await
     }
 
     pub async fn upsert_bus(
@@ -787,29 +835,31 @@ impl AdminStore {
         bus.heading = bus.heading.filter(|h| h.is_finite()).map(|h| h.rem_euclid(360.0));
         bus.speed = bus.speed.filter(|s| s.is_finite()).map(|s| s.max(0.0));
 
-        let mut guard = self.data.write().await;
-        let city = guard.cities.entry(pref.to_string()).or_default();
-        if let Some(pos) = city.added_buses.iter().position(|b| b.id == bus.id) {
-            city.added_buses[pos] = bus.clone();
-        } else {
-            city.added_buses.push(bus.clone());
-        }
-        let updated = city.clone();
-        self.persist(&guard).await?;
-        Ok((bus, updated))
+        let pref_owned = pref.to_string();
+        self.mutate_and_persist(move |data| {
+            let city = data.cities.entry(pref_owned).or_default();
+            if let Some(pos) = city.added_buses.iter().position(|b| b.id == bus.id) {
+                city.added_buses[pos] = bus.clone();
+            } else {
+                city.added_buses.push(bus.clone());
+            }
+            Ok((bus, city.clone()))
+        })
+        .await
     }
 
     pub async fn remove_bus(&self, pref: &str, id: &str) -> anyhow::Result<CityOverrides> {
-        let target = id.trim();
+        let target = id.trim().to_string();
         if target.is_empty() {
             anyhow::bail!("bus id is required");
         }
-        let mut guard = self.data.write().await;
-        let city = guard.cities.entry(pref.to_string()).or_default();
-        city.added_buses.retain(|b| b.id != target);
-        let updated = city.clone();
-        self.persist(&guard).await?;
-        Ok(updated)
+        let pref_owned = pref.to_string();
+        self.mutate_and_persist(move |data| {
+            let city = data.cities.entry(pref_owned).or_default();
+            city.added_buses.retain(|b| b.id != target);
+            Ok(city.clone())
+        })
+        .await
     }
 
     pub async fn reset_city_scope(
@@ -817,45 +867,47 @@ impl AdminStore {
         pref: &str,
         scope: &str,
     ) -> anyhow::Result<(CityOverrides, Vec<String>)> {
-        let mut guard = self.data.write().await;
-        let city = guard.cities.entry(pref.to_string()).or_default();
-        let mut removed_bus_ids = Vec::new();
-        match scope {
-            "routes" => {
-                city.added_corridors.clear();
-                city.removed_corridors.clear();
-                city.corridor_order.clear();
-                city.corridor_groups.clear();
-                city.leg_stop_orders.clear();
-                city.corridor_termini.clear();
+        let pref_owned = pref.to_string();
+        let scope_owned = scope.to_string();
+        self.mutate_and_persist(move |data| {
+            let city = data.cities.entry(pref_owned).or_default();
+            let mut removed_bus_ids = Vec::new();
+            match scope_owned.as_str() {
+                "routes" => {
+                    city.added_corridors.clear();
+                    city.removed_corridors.clear();
+                    city.corridor_order.clear();
+                    city.corridor_groups.clear();
+                    city.leg_stop_orders.clear();
+                    city.corridor_termini.clear();
+                }
+                "stops" => {
+                    city.added_stops.clear();
+                    city.removed_stops.clear();
+                    city.bold_stops.clear();
+                }
+                "buses" => {
+                    removed_bus_ids = city.added_buses.iter().map(|b| b.id.clone()).collect();
+                    city.added_buses.clear();
+                }
+                "all" => {
+                    city.added_corridors.clear();
+                    city.removed_corridors.clear();
+                    city.corridor_order.clear();
+                    city.corridor_groups.clear();
+                    city.leg_stop_orders.clear();
+                    city.corridor_termini.clear();
+                    city.added_stops.clear();
+                    city.removed_stops.clear();
+                    city.bold_stops.clear();
+                    removed_bus_ids = city.added_buses.iter().map(|b| b.id.clone()).collect();
+                    city.added_buses.clear();
+                }
+                _ => anyhow::bail!("invalid reset scope"),
             }
-            "stops" => {
-                city.added_stops.clear();
-                city.removed_stops.clear();
-                city.bold_stops.clear();
-            }
-            "buses" => {
-                removed_bus_ids = city.added_buses.iter().map(|b| b.id.clone()).collect();
-                city.added_buses.clear();
-            }
-            "all" => {
-                city.added_corridors.clear();
-                city.removed_corridors.clear();
-                city.corridor_order.clear();
-                city.corridor_groups.clear();
-                city.leg_stop_orders.clear();
-                city.corridor_termini.clear();
-                city.added_stops.clear();
-                city.removed_stops.clear();
-                city.bold_stops.clear();
-                removed_bus_ids = city.added_buses.iter().map(|b| b.id.clone()).collect();
-                city.added_buses.clear();
-            }
-            _ => anyhow::bail!("invalid reset scope"),
-        }
-        let updated = city.clone();
-        self.persist(&guard).await?;
-        Ok((updated, removed_bus_ids))
+            Ok((city.clone(), removed_bus_ids))
+        })
+        .await
     }
 
     pub async fn menu_links(&self) -> Vec<MenuLink> {
@@ -873,17 +925,18 @@ impl AdminStore {
                     anyhow::bail!("Label dan link wajib diisi untuk tombol yang aktif");
                 }
                 if !is_safe_redirect_url(&item.url) {
-                    anyhow::bail!("Link harus diawali https://, http://, atau /");
+                    anyhow::bail!("Link harus diawali https:// atau path internal /");
                 }
             } else if !item.url.is_empty() && !is_safe_redirect_url(&item.url) {
-                anyhow::bail!("Link harus diawali https://, http://, atau /");
+                anyhow::bail!("Link harus diawali https:// atau path internal /");
             }
             out.push(item);
         }
-        let mut guard = self.data.write().await;
-        guard.menu_links = out.clone();
-        self.persist(&guard).await?;
-        Ok(out)
+        self.mutate_and_persist(move |data| {
+            data.menu_links = out.clone();
+            Ok(out)
+        })
+        .await
     }
 
     pub async fn city_popup(&self, pref: &str) -> CityPopup {
@@ -905,7 +958,7 @@ impl AdminStore {
         popup.image_url = popup.image_url.trim().to_string();
         if !popup.image_url.is_empty() {
             if !is_safe_image_url(&popup.image_url) {
-                anyhow::bail!("Gambar harus berupa URL http(s)://, path /, atau berkas gambar yang diunggah");
+                anyhow::bail!("Gambar harus berupa URL https://, path /, atau berkas gambar yang diunggah");
             }
             if popup.image_url.len() > 3_000_000 {
                 anyhow::bail!("Ukuran gambar terlalu besar (maksimal 2 MB)");
@@ -918,28 +971,56 @@ impl AdminStore {
         {
             anyhow::bail!("Isi minimal teks atau gambar untuk mengaktifkan popup");
         }
-        let mut guard = self.data.write().await;
-        guard
-            .cities
-            .entry(pref.to_string())
-            .or_default()
-            .welcome_popup = Some(popup.clone());
-        self.persist(&guard).await?;
-        Ok(popup)
+        let pref_owned = pref.to_string();
+        self.mutate_and_persist(move |data| {
+            data.cities
+                .entry(pref_owned)
+                .or_default()
+                .welcome_popup = Some(popup.clone());
+            Ok(popup)
+        })
+        .await
     }
 }
 
+fn is_safe_internal_path(trimmed: &str) -> bool {
+    trimmed.starts_with('/') && !trimmed.starts_with("//") && !trimmed.starts_with("/\\")
+}
+
+fn is_safe_https_url(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("https://") && trimmed.len() > "https://".len()
+}
+
 fn is_safe_redirect_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with('/')
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    is_safe_https_url(trimmed) || is_safe_internal_path(trimmed)
 }
 
 fn is_safe_image_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    lower.starts_with("https://")
-        || lower.starts_with("http://")
-        || lower.starts_with('/')
-        || lower.starts_with("data:image/")
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in [
+        "data:image/png;base64,",
+        "data:image/jpeg;base64,",
+        "data:image/webp;base64,",
+        "data:image/gif;base64,",
+    ] {
+        if lower.starts_with(prefix) {
+            let b64 = &trimmed[prefix.len()..];
+            return !b64.is_empty()
+                && !b64.chars().any(|c| c.is_whitespace())
+                && BASE64_STANDARD.decode(b64).is_ok();
+        }
+    }
+    !trimmed.chars().any(|c| c.is_whitespace())
+        && (is_safe_https_url(trimmed) || is_safe_internal_path(trimmed))
 }
 
 pub fn norm_code(s: &str) -> String {
@@ -969,37 +1050,17 @@ pub fn verify_secret(expected: &Option<String>, provided: &str) -> bool {
     };
     let a = exp.as_bytes();
     let b = provided.as_bytes();
-    if a.is_empty() || a.len() != b.len() {
+    if a.is_empty() {
         return false;
     }
-    let mut diff: u8 = 0;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    let max_len = a.len().max(b.len());
+    let mut diff: usize = a.len() ^ b.len();
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
     }
     diff == 0
-}
-
-pub fn extract_username(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get("x-admin-username")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
-pub fn extract_secret(headers: &HeaderMap) -> Option<&str> {
-    if let Some(val) = headers.get("x-admin-secret").and_then(|v| v.to_str().ok()) {
-        return Some(val.trim());
-    }
-    if let Some(auth) = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(token) = auth.strip_prefix("Bearer ") {
-            return Some(token.trim());
-        }
-    }
-    None
 }
 
 fn value_string(val: &Value) -> String {
@@ -1568,8 +1629,21 @@ mod tests {
         assert!(!verify_secret(&None, "abc"));
         assert!(!verify_secret(&Some(String::new()), ""));
         assert!(!verify_secret(&Some("secret123".into()), "secret12"));
+        assert!(!verify_secret(&Some("secret123".into()), "secret1234"));
         assert!(!verify_secret(&Some("secret123".into()), "secret124"));
         assert!(verify_secret(&Some("secret123".into()), "secret123"));
+    }
+
+    #[test]
+    fn is_safe_image_url_blocks_svg_and_invalid_data_uris() {
+        assert!(is_safe_image_url("https://cdn.example.com/banner.png"));
+        assert!(is_safe_image_url("/assets/banner.png"));
+        assert!(is_safe_image_url("data:image/png;base64,iVBORw0KGgo="));
+        assert!(is_safe_image_url("DATA:IMAGE/JPEG;BASE64,/9j/4AAQ"));
+        assert!(!is_safe_image_url("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="));
+        assert!(!is_safe_image_url("data:image/png,<script>alert(1)</script>"));
+        assert!(!is_safe_image_url("data:image/png;base64,not valid base64!"));
+        assert!(!is_safe_image_url("javascript:alert(1)"));
     }
 
     #[test]
@@ -2182,14 +2256,25 @@ mod tests {
         let store = AdminStore::load(path.clone()).await;
 
         assert!(store.menu_links().await.is_empty());
-        assert!(store
-            .set_menu_links(vec![MenuLink {
-                enabled: true,
-                label: "XSS".into(),
-                url: "javascript:alert(1)".into(),
-            }])
-            .await
-            .is_err());
+        for bad_url in [
+            "javascript:alert(1)",
+            "http://example.com/insecure",
+            "//evil.com/phish",
+            "/\\evil.com",
+            "https://",
+        ] {
+            assert!(
+                store
+                    .set_menu_links(vec![MenuLink {
+                        enabled: true,
+                        label: "Bad".into(),
+                        url: bad_url.into(),
+                    }])
+                    .await
+                    .is_err(),
+                "expected {bad_url} to be rejected"
+            );
+        }
 
         let saved = store
             .set_menu_links(vec![

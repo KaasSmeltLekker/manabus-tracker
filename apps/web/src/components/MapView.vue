@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { setWorkerUrl } from "maplibre-gl";
@@ -18,7 +18,10 @@ import {
   findCorridorByCode,
   formatIdleAge,
   formatStopLabel,
+  isMainBrtCorridor,
+  isTjMikrotransRoute,
   lookupCorridorValue,
+  normalizeColor,
   resolveCorridorAlias,
   sameCorridorCode,
   stopServingCorridors,
@@ -34,10 +37,15 @@ if (import.meta.env.PROD) {
 }
 
 const props = defineProps<{
-  mode: "all" | "single";
+  mode: "all" | "single" | "stop";
   focusBus: { id: string; seq: number } | null;
   focusStop: { id: string; seq: number } | null;
+  activeStopId?: string | null;
   bottomInset?: number;
+}>();
+
+const emit = defineEmits<{
+  openStopArrival: [stopId: string];
 }>();
 
 const store = useBusStore();
@@ -49,10 +57,20 @@ const {
   visibleCorridorLines,
   selectedCorridor,
   stops,
+  selectedStop,
+  tjAllStops,
+  showMainBrt,
+  showNbrtLintas,
+  showMikrotrans,
+  showTransJabodetabek,
+  showTransBandara,
+  showRoyaltrans,
+  showRouteLines,
   operator,
   corridorColors,
   hiddenCombinedCorridorKeys,
   hideCombinedForCurrentCity,
+  focusedTjRoute,
   userLocation,
   locationPanSeq,
   trackingLocation,
@@ -60,18 +78,28 @@ const {
   locationError,
 } = storeToRefs(store);
 
-const FALLBACK_COLOR = "#0284c7";
-const PARKED_AFTER_S = 10 * 60;
+const isJakarta = computed(() => store.pref === "3101");
 
-function isBusParked(b: Bus): boolean {
-  return b.speed != null && Math.round(b.speed) === 0 && (b.stopped_s ?? 0) >= PARKED_AFTER_S;
-}
+const FALLBACK_COLOR = "#0284c7";
+
+const isTouchDevice =
+  typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
+const isLowEndDevice =
+  typeof navigator !== "undefined" &&
+  ((typeof navigator.hardwareConcurrency === "number" && navigator.hardwareConcurrency <= 4) ||
+    (typeof (navigator as Navigator & { deviceMemory?: number }).deviceMemory === "number" &&
+      (navigator as Navigator & { deviceMemory?: number }).deviceMemory! <= 4) ||
+    (typeof window !== "undefined" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches));
 
 interface BusMarkerEntry {
   marker: L.Marker;
   lat: number;
   lng: number;
-  iconKey: string;
+  color: string;
+  deg: number;
+  stale: boolean;
+  compact: boolean;
   tipKey: string;
 }
 
@@ -98,23 +126,28 @@ function zoomOut() {
   map.flyTo(map.getCenter(), next, { duration: 0.25, easeLinearity: 0.5 });
 }
 
+type StopMarker = L.CircleMarker | L.Marker;
+
 let map: L.Map | undefined;
 let glLayer: ReturnType<typeof maplibreGL> | undefined;
 let routeRenderer: L.Canvas | undefined;
 let routeCasingLayer: L.LayerGroup | undefined;
 let routeLayer: L.LayerGroup | undefined;
+let activeStopLayer: L.LayerGroup | undefined;
 let stopRenderer: L.Canvas | undefined;
 let stopLayer: L.LayerGroup | undefined;
 let userLayer: L.LayerGroup | undefined;
 let fittedCode: string | null = null;
+let fittedStopId: string | null = null;
 let pendingFocusStopId: string | null = null;
 let disposed = false;
 let hoverCloseTimer: ReturnType<typeof setTimeout> | null = null;
-let hoveredPopupMarker: L.CircleMarker | null = null;
-let pinnedPopupMarker: L.CircleMarker | null = null;
+let hoveredPopupMarker: StopMarker | null = null;
+let pinnedPopupMarker: StopMarker | null = null;
 let resizeObserver: ResizeObserver | undefined;
+let lastBusTap: { id: string; at: number } | null = null;
 const markers = new Map<string, BusMarkerEntry>();
-const stopMarkers = new Map<string, L.CircleMarker>();
+const stopMarkers = new Map<string, StopMarker>();
 
 function cancelPopupClose() {
   if (hoverCloseTimer) {
@@ -123,7 +156,7 @@ function cancelPopupClose() {
   }
 }
 
-function schedulePopupClose(target: L.CircleMarker) {
+function schedulePopupClose(target: StopMarker) {
   cancelPopupClose();
   if (pinnedPopupMarker === target) return;
   hoverCloseTimer = setTimeout(() => {
@@ -166,6 +199,8 @@ function busDisplayCorridor(b: Bus): string {
 }
 
 function busColor(b: Bus, colorMap: Record<string, string>): string {
+  const direct = normalizeColor(b.color ?? undefined);
+  if (direct) return direct;
   if (!b.corridor) return FALLBACK_COLOR;
   const key = busDisplayCorridor(b);
   return (
@@ -175,30 +210,37 @@ function busColor(b: Bus, colorMap: Record<string, string>): string {
   );
 }
 
-function arrowIcon(color: string, heading: number, stale: boolean): L.DivIcon {
+function arrowIcon(color: string, heading: number, stale: boolean, compact = false): L.DivIcon {
   const deg = Number.isFinite(heading) ? Math.round(heading) : 0;
+  const safeColor = normalizeColor(color) ?? FALLBACK_COLOR;
+  const box = compact ? 24 : 34;
+  const half = box / 2;
+  const svgSize = compact ? 18 : 28;
+  const strokeWidth = compact ? 2 : 1.8;
   return L.divIcon({
     className: "bus-arrow-icon",
-    iconSize: [34, 34],
-    iconAnchor: [17, 17],
-    html: `<div class="bus-arrow${stale ? " stale" : ""}" style="transform: rotate(${deg}deg)"><svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true"><path d="M12 2L20 21L12 16.5L4 21Z" fill="${color}" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/></svg></div>`,
+    iconSize: [box, box],
+    iconAnchor: [half, half],
+    html: `<div class="bus-arrow${stale ? " stale" : ""}" style="width:${box}px;height:${box}px;transform: rotate(${deg}deg)"><svg viewBox="0 0 24 24" width="${svgSize}" height="${svgSize}" aria-hidden="true"><path d="M12 2L20 21L12 16.5L4 21Z" fill="${safeColor}" stroke="#ffffff" stroke-width="${strokeWidth}" stroke-linejoin="round"/></svg></div>`,
   });
 }
 
 function tooltip(b: Bus, color: string): string {
+  const safeColor = normalizeColor(color) ?? FALLBACK_COLOR;
   const code = busDisplayCorridor(b);
   const badge = code ? corridorBadgeForKey(corridors.value, code, store.pref) : "?";
-  const head = `<div class="bus-tip-head"><span class="bus-tip-badge" style="background:${color};color:${contrastText(color)}">${esc(badge)}</span><span class="bus-tip-name">${esc(b.name ?? "")}</span></div>`;
-  const toward = b.toward
-    ? `<div class="bus-tip-toward">${esc(formatStopLabel(b.toward))}</div>`
+  const titleName = b.name ?? b.vehicle_type ?? "";
+  const head = `<div class="bus-tip-head"><span class="bus-tip-badge" style="background:${safeColor};color:${contrastText(safeColor)}">${esc(badge)}</span><span class="bus-tip-name">${esc(titleName)}</span></div>`;
+  const sub = b.toward || b.route_name || "";
+  const toward = sub
+    ? `<div class="bus-tip-toward">${esc(formatStopLabel(sub))}</div>`
+    : "";
+  const nextLine = b.next_halte
+    ? `<div class="bus-tip-meta">Berikutnya: ${esc(formatStopLabel(b.next_halte))}</div>`
     : "";
   const statusText =
-    b.speed != null
-      ? Math.round(b.speed) > 0
-        ? `${Math.round(b.speed)} km/jam · Bergerak`
-        : isBusParked(b)
-          ? "0 km/jam · Terparkir"
-          : "0 km/jam · Berhenti"
+    b.vehicle_type && b.name
+      ? esc(b.vehicle_type)
       : b.plate
         ? esc(b.plate)
         : "";
@@ -206,13 +248,28 @@ function tooltip(b: Bus, color: string): string {
   const stale = b.stale
     ? `<div class="bus-tip-stale">Diperbarui ${formatIdleAge(b.fix_age_s)}</div>`
     : "";
-  return `${head}${toward}${meta}${stale}`;
+  return `${head}${toward}${nextLine}${meta}${stale}`;
 }
 
 function routeTooltip(line: CorridorLine): string {
-  const head = `<div class="bus-tip-head"><span class="bus-tip-badge" style="background:${line.color};color:${contrastText(line.color)}">${esc(corridorBadgeForKey(corridors.value, line.code, store.pref))}</span><span class="bus-tip-name">${esc(line.name)}</span></div>`;
+  const safeColor = normalizeColor(line.color) ?? FALLBACK_COLOR;
+  const head = `<div class="bus-tip-head"><span class="bus-tip-badge" style="background:${safeColor};color:${contrastText(safeColor)}">${esc(corridorBadgeForKey(corridors.value, line.code, store.pref))}</span><span class="bus-tip-name">${esc(line.name)}</span></div>`;
   const via = line.via ? `<div class="bus-tip-toward">${esc(line.via)}</div>` : "";
   return `${head}${via}`;
+}
+
+function isTjBrtStop(stop: BusStop): boolean {
+  if (stop.isHalte === true) return true;
+  if (isMainBrtCorridor(stop.kor)) return true;
+  return stop.corridors.some((c) => isMainBrtCorridor(c));
+}
+
+function formatStopPopupName(stop: BusStop): string {
+  const name = stop.sh_name.trim();
+  if (isJakarta.value && isTjBrtStop(stop) && !/\s-\s*brt$/i.test(name)) {
+    return `${name} - BRT`;
+  }
+  return stop.sh_name;
 }
 
 function buildStopPopup(stop: BusStop, colorMap: Record<string, string>): HTMLElement {
@@ -221,18 +278,22 @@ function buildStopPopup(stop: BusStop, colorMap: Record<string, string>): HTMLEl
 
   const title = document.createElement("div");
   title.className = "stop-popup-name";
-  title.textContent = stop.sh_name;
+  title.textContent = formatStopPopupName(stop);
   wrap.appendChild(title);
 
+  const allStopsSource = isJakarta.value ? tjAllStops.value : stops.value;
   const allBadges = stopServingCorridors(
     stop,
-    stops.value,
+    allStopsSource,
     colorMap,
     store.pref,
     corridors.value,
     hiddenCombinedCorridorKeys.value,
   );
-  const activeKey = props.mode === "single" ? selectedCorridor.value?.trim().toUpperCase() ?? "" : "";
+  const activeKey =
+    !isJakarta.value && props.mode === "single"
+      ? selectedCorridor.value?.trim().toUpperCase() ?? ""
+      : "";
   const activeCorridor = activeKey ? findCorridorByCode(corridors.value, activeKey) : undefined;
   const activeTargets = [
     activeKey,
@@ -272,6 +333,19 @@ function buildStopPopup(stop: BusStop, colorMap: Record<string, string>): HTMLEl
     wrap.appendChild(row);
   }
 
+  if (isJakarta.value) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "stop-popup-btn";
+    btn.textContent = "Lihat kedatangan";
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      map?.closePopup();
+      emit("openStopArrival", stop.sh_id);
+    });
+    wrap.appendChild(btn);
+  }
+
   return wrap;
 }
 
@@ -284,14 +358,56 @@ function effectiveBottomInset(): number {
 
 function setViewWithInset(latlng: L.LatLngExpression, zoom: number) {
   if (!map) return;
-  const inset = effectiveBottomInset();
-  if (inset > 0) {
+  const bottomInset = effectiveBottomInset();
+  const leftInset = isJakarta.value && typeof window !== "undefined" && window.innerWidth >= 769 ? 356 : 0;
+  if (bottomInset > 0 || leftInset > 0) {
     const pt = map.project(latlng, zoom);
-    const shifted = map.unproject(L.point(pt.x, pt.y + inset / 2), zoom);
+    const shifted = map.unproject(
+      L.point(pt.x - leftInset / 2, pt.y + bottomInset / 2),
+      zoom,
+    );
     map.setView(shifted, zoom);
   } else {
     map.setView(latlng, zoom);
   }
+}
+
+function fitActiveStop() {
+  if (!map || props.mode !== "stop" || !props.activeStopId) return;
+  if (fittedStopId === props.activeStopId) return;
+  const marker = stopMarkers.get(props.activeStopId);
+  if (marker) {
+    setViewWithInset(marker.getLatLng(), Math.max(map.getZoom(), 15));
+    fittedStopId = props.activeStopId;
+    return;
+  }
+  const sel = selectedStop.value;
+  if (sel && sel.sh_id.toLowerCase() === props.activeStopId.toLowerCase()) {
+    setViewWithInset([sel.lat, sel.lng], Math.max(map.getZoom(), 15));
+    fittedStopId = props.activeStopId;
+  }
+}
+
+function syncActiveStopHighlight() {
+  if (!map || !activeStopLayer) return;
+  activeStopLayer.clearLayers();
+  if (props.mode !== "stop" || !props.activeStopId) return;
+  const target =
+    stopMarkers.get(props.activeStopId)?.getLatLng() ??
+    (selectedStop.value?.sh_id.toLowerCase() === props.activeStopId.toLowerCase()
+      ? L.latLng(selectedStop.value.lat, selectedStop.value.lng)
+      : null);
+  if (!target) return;
+  L.marker(target, {
+    pane: "activeStopPane",
+    icon: L.divIcon({
+      className: "active-stop-icon",
+      iconSize: [28, 28],
+      iconAnchor: [14, 14],
+      html: '<div class="active-stop-ring"></div>',
+    }),
+    interactive: false,
+  }).addTo(activeStopLayer);
 }
 
 function fitSelectedRoute() {
@@ -299,7 +415,9 @@ function fitSelectedRoute() {
   if (props.mode !== "single") {
     if (fittedCode !== null) {
       fittedCode = null;
-      setViewWithInset(operator.value.center, 12);
+      if (props.mode !== "stop") {
+        setViewWithInset(operator.value.center, isJakarta.value ? 13 : 12);
+      }
     }
     return;
   }
@@ -317,8 +435,9 @@ function fitSelectedRoute() {
   }
   if (bounds.isValid()) {
     const inset = effectiveBottomInset();
+    const leftPad = isJakarta.value && typeof window !== "undefined" && window.innerWidth >= 769 ? 372 : 40;
     map.fitBounds(bounds, {
-      paddingTopLeft: [40, 40],
+      paddingTopLeft: [leftPad, 40],
       paddingBottomRight: [40, 40 + inset],
       maxZoom: 15,
     });
@@ -346,8 +465,13 @@ function syncRoutes() {
   if (!map || !routeCasingLayer || !routeLayer || !routeRenderer) return;
   routeCasingLayer.clearLayers();
   routeLayer.clearLayers();
+  if (isJakarta.value && !showRouteLines.value) return;
   const focused = selectedCorridor.value !== null;
   const lines = visibleCorridorLines.value;
+  const denseNetwork = isJakarta.value && !focused && lines.length > 30;
+  const casingWeight = denseNetwork ? 3.8 : focused ? 8 : 5.5;
+  const lineWeight = denseNetwork ? 2.4 : focused ? 5 : 3.5;
+  const lineOpacity = denseNetwork ? 0.72 : focused ? 0.95 : 0.82;
 
   for (const line of lines) {
     const casingColor =
@@ -358,8 +482,9 @@ function syncRoutes() {
         : isDarkColor(line.color)
           ? "#d6d0c4"
           : "#181511";
-    const casingOpacity =
-      theme.value === "light"
+    const casingOpacity = denseNetwork
+      ? 0.6
+      : theme.value === "light"
         ? focused
           ? 0.95
           : 0.88
@@ -375,7 +500,7 @@ function syncRoutes() {
         pane: "routesPane",
         renderer: routeRenderer,
         color: casingColor,
-        weight: focused ? 8 : 5.5,
+        weight: casingWeight,
         opacity: casingOpacity,
         lineCap: "round",
         lineJoin: "round",
@@ -392,8 +517,8 @@ function syncRoutes() {
         pane: "routesPane",
         renderer: routeRenderer,
         color: line.color,
-        weight: focused ? 5 : 3.5,
-        opacity: focused ? 0.95 : 0.82,
+        weight: lineWeight,
+        opacity: lineOpacity,
         lineCap: "round",
         lineJoin: "round",
         interactive: allowRouteInteraction,
@@ -412,17 +537,212 @@ function stopStyleFor(
   filtered: boolean,
   touch: boolean,
   color: string,
+  isHalte?: boolean,
 ) {
+  if (filtered) {
+    return {
+      radius: touch ? 6.5 : 5.5,
+      color,
+      weight: 2.2,
+      opacity: 0.95,
+    };
+  }
+  if (isHalte === false) {
+    return {
+      radius: touch ? 5.8 : 4.8,
+      color,
+      weight: 1.8,
+      opacity: 0.9,
+    };
+  }
   return {
-    radius: filtered ? (touch ? 6 : 5) : touch ? 4.5 : 3.5,
+    radius: touch ? 5.5 : 4.5,
     color,
-    weight: filtered ? 2 : 1.5,
-    opacity: filtered ? 0.95 : 0.85,
+    weight: 1.8,
+    opacity: 0.92,
   };
 }
 
+function brtStopSquareIcon(filtered: boolean, touch: boolean, color: string): L.DivIcon {
+  const safeColor = normalizeColor(color) ?? "#111111";
+  const boxSize = filtered ? (touch ? 22 : 20) : touch ? 20 : 18;
+  const hitSize = touch ? 30 : 24;
+  const borderWidth = filtered ? 3 : 2.6;
+  const radius = filtered ? 5.5 : 4.5;
+  return L.divIcon({
+    className: "tj-brt-stop-icon",
+    iconSize: [hitSize, hitSize],
+    iconAnchor: [hitSize / 2, hitSize / 2],
+    popupAnchor: [0, -Math.ceil(boxSize / 2)],
+    html: `<div class="tj-brt-stop-sq" style="width:${boxSize}px;height:${boxSize}px;border-color:${safeColor};border-width:${borderWidth}px;border-radius:${radius}px"></div>`,
+  });
+}
+
+function createStopMarker(
+  stop: BusStop,
+  style: { radius: number; color: string; weight: number; opacity: number },
+  touch: boolean,
+  filtered: boolean,
+  isBrtSquare: boolean,
+): StopMarker {
+  const marker: StopMarker = isBrtSquare
+    ? L.marker([stop.lat, stop.lng], {
+        pane: "brtStopsPane",
+        icon: brtStopSquareIcon(filtered, touch, style.color),
+      })
+    : L.circleMarker([stop.lat, stop.lng], {
+        pane: "stopsPane",
+        renderer: stopRenderer,
+        radius: style.radius,
+        color: style.color,
+        weight: style.weight,
+        opacity: style.opacity,
+        fillColor: "#ffffff",
+        fillOpacity: 0.95,
+      });
+
+  marker.bindPopup(() => buildStopPopup(stop, corridorColors.value), {
+    className: "stop-popup-shell",
+    minWidth: 210,
+    maxWidth: 270,
+    offset: [0, -2],
+    autoPan: false,
+  });
+
+  marker.off("click");
+  if (touch) {
+    marker.on("click", () => {
+      if (marker.isPopupOpen()) {
+        marker.closePopup();
+      } else {
+        marker.openPopup();
+      }
+    });
+  } else {
+    marker.on("mouseover", () => {
+      cancelPopupClose();
+      hoveredPopupMarker = marker;
+      if (!marker.isPopupOpen()) {
+        pinnedPopupMarker = null;
+        marker.openPopup();
+      }
+    });
+    marker.on("mouseout", () => {
+      schedulePopupClose(marker);
+    });
+    marker.on("click", () => {
+      cancelPopupClose();
+      if (pinnedPopupMarker === marker && marker.isPopupOpen()) {
+        pinnedPopupMarker = null;
+        marker.closePopup();
+      } else {
+        pinnedPopupMarker = marker;
+        hoveredPopupMarker = marker;
+        if (!marker.isPopupOpen()) {
+          marker.openPopup();
+        }
+      }
+    });
+    marker.on("popupopen", () => {
+      const el = marker.getPopup()?.getElement();
+      if (!el) return;
+      el.onmouseenter = () => cancelPopupClose();
+      el.onmouseleave = () => schedulePopupClose(marker);
+    });
+    marker.on("popupclose", () => {
+      if (pinnedPopupMarker === marker) pinnedPopupMarker = null;
+      if (hoveredPopupMarker === marker) hoveredPopupMarker = null;
+    });
+  }
+  return marker;
+}
+
+let lastStopRenderMode = "";
+let stopRafId: number | null = null;
+
+function scheduleSyncStops() {
+  if (stopRafId !== null) return;
+  stopRafId = requestAnimationFrame(() => {
+    stopRafId = null;
+    syncStops();
+  });
+}
+
 function syncStops() {
-  if (!map || !stopLayer || !stopRenderer) return;
+  if (!map || !stopLayer || !stopRenderer || disposed) return;
+  const touch =
+    typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
+
+  if (isJakarta.value) {
+    const focusedStopMode = props.mode === "single" || selectedCorridor.value !== null;
+    const modeKey = `${selectedCorridor.value ?? "overview"}|${showMainBrt.value ? 1 : 0}|${showNbrtLintas.value ? 1 : 0}|${showMikrotrans.value ? 1 : 0}|${showTransJabodetabek.value ? 1 : 0}|${showTransBandara.value ? 1 : 0}|${showRoyaltrans.value ? 1 : 0}`;
+    const styleChanged = lastStopRenderMode !== modeKey;
+    lastStopRenderMode = modeKey;
+
+    let targetStops = visibleStops.value;
+    if (!focusedStopMode) {
+      const bounds = map.getBounds().pad(0.2);
+      const inView = targetStops.filter((st) => bounds.contains([st.lat, st.lng]));
+      const cap = isLowEndDevice ? 300 : isTouchDevice ? 450 : 700;
+      if (inView.length > cap) {
+        const sampled: typeof inView = [];
+        const step = inView.length / cap;
+        for (let i = 0; i < cap; i++) {
+          sampled.push(inView[Math.floor(i * step)]);
+        }
+        targetStops = sampled;
+      } else {
+        targetStops = inView;
+      }
+      if (
+        props.activeStopId &&
+        selectedStop.value &&
+        selectedStop.value.sh_id.toLowerCase() === props.activeStopId.toLowerCase() &&
+        !targetStops.some((st) => st.sh_id.toLowerCase() === props.activeStopId?.toLowerCase())
+      ) {
+        targetStops = [...targetStops, selectedStop.value];
+      }
+    }
+
+    const renderSet = new Set(targetStops.map((st) => st.sh_id));
+    for (const [id, marker] of stopMarkers) {
+      if (renderSet.has(id) && !styleChanged) continue;
+      if (!renderSet.has(id) && marker.isPopupOpen()) continue;
+      if (!renderSet.has(id)) {
+        stopLayer.removeLayer(marker);
+        stopMarkers.delete(id);
+        if (hoveredPopupMarker === marker) hoveredPopupMarker = null;
+        if (pinnedPopupMarker === marker) pinnedPopupMarker = null;
+      }
+    }
+
+    const activeTjColor = focusedStopMode
+      ? (visibleCorridorLines.value[0]?.color ?? "#00609C")
+      : "#111111";
+
+    for (const stop of targetStops) {
+      const brtSquare = isTjBrtStop(stop);
+      const stroke = focusedStopMode ? activeTjColor : "#111111";
+      const style = stopStyleFor(focusedStopMode, touch, stroke, stop.isHalte);
+      const existing = stopMarkers.get(stop.sh_id);
+      if (existing) {
+        if (styleChanged) {
+          if (existing instanceof L.CircleMarker) {
+            existing.setStyle(style);
+          } else {
+            existing.setIcon(brtStopSquareIcon(focusedStopMode, touch, stroke));
+          }
+        }
+        continue;
+      }
+      const marker = createStopMarker(stop, style, touch, focusedStopMode, brtSquare);
+      marker.addTo(stopLayer);
+      stopMarkers.set(stop.sh_id, marker);
+    }
+    return;
+  }
+
+  lastStopRenderMode = "";
   cancelPopupClose();
   hoveredPopupMarker = null;
   pinnedPopupMarker = null;
@@ -431,78 +751,13 @@ function syncStops() {
   const filtered = selectedCorridor.value !== null;
   const sel = selectedCorridor.value;
   const activeColor = sel ? (lookupCorridorValue(corridorColors.value, sel) ?? null) : null;
-  const touch =
-    typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
 
   for (const stop of visibleStops.value) {
     if (stopMarkers.has(stop.sh_id)) continue;
     const stroke = props.mode === "all" ? "#111111" : (activeColor ?? stop.color);
     const style = stopStyleFor(filtered, touch, stroke);
-    const marker = L.circleMarker([stop.lat, stop.lng], {
-      pane: "stopsPane",
-      renderer: stopRenderer,
-      radius: style.radius,
-      color: style.color,
-      weight: style.weight,
-      opacity: style.opacity,
-      fillColor: "#ffffff",
-      fillOpacity: 0.95,
-    })
-      .bindPopup(() => buildStopPopup(stop, corridorColors.value), {
-        className: "stop-popup-shell",
-        minWidth: 210,
-        maxWidth: 270,
-        offset: [0, -2],
-        autoPan: false,
-      })
-      .addTo(stopLayer);
-
-    marker.off("click");
-    if (touch) {
-      marker.on("click", () => {
-        if (marker.isPopupOpen()) {
-          marker.closePopup();
-        } else {
-          marker.openPopup();
-        }
-      });
-    } else {
-      marker.on("mouseover", () => {
-        cancelPopupClose();
-        hoveredPopupMarker = marker;
-        if (!marker.isPopupOpen()) {
-          pinnedPopupMarker = null;
-          marker.openPopup();
-        }
-      });
-      marker.on("mouseout", () => {
-        schedulePopupClose(marker);
-      });
-      marker.on("click", () => {
-        cancelPopupClose();
-        if (pinnedPopupMarker === marker && marker.isPopupOpen()) {
-          pinnedPopupMarker = null;
-          marker.closePopup();
-        } else {
-          pinnedPopupMarker = marker;
-          hoveredPopupMarker = marker;
-          if (!marker.isPopupOpen()) {
-            marker.openPopup();
-          }
-        }
-      });
-      marker.on("popupopen", () => {
-        const el = marker.getPopup()?.getElement();
-        if (!el) return;
-        el.onmouseenter = () => cancelPopupClose();
-        el.onmouseleave = () => schedulePopupClose(marker);
-      });
-      marker.on("popupclose", () => {
-        if (pinnedPopupMarker === marker) pinnedPopupMarker = null;
-        if (hoveredPopupMarker === marker) hoveredPopupMarker = null;
-      });
-    }
-
+    const marker = createStopMarker(stop, style, touch, filtered, false);
+    marker.addTo(stopLayer);
     stopMarkers.set(stop.sh_id, marker);
   }
 
@@ -520,59 +775,147 @@ function syncStops() {
 }
 
 let markerRafId: number | null = null;
+let markerThrottleTimer: ReturnType<typeof setTimeout> | null = null;
+let lastMarkerSyncMs = 0;
+
+function onMapVisibilityChange() {
+  if (typeof document !== "undefined" && document.visibilityState === "visible") {
+    scheduleSyncMarkers();
+  }
+}
 
 function scheduleSyncMarkers() {
-  if (markerRafId !== null) return;
-  markerRafId = requestAnimationFrame(() => {
-    markerRafId = null;
-    syncMarkers();
-  });
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+  if (markerRafId !== null || markerThrottleTimer !== null) return;
+  const minIntervalMs = isLowEndDevice ? 250 : isTouchDevice ? 120 : 0;
+  const elapsed = performance.now() - lastMarkerSyncMs;
+  const run = () => {
+    markerRafId = requestAnimationFrame(() => {
+      markerRafId = null;
+      lastMarkerSyncMs = performance.now();
+      syncMarkers();
+    });
+  };
+  if (minIntervalMs > 0 && elapsed < minIntervalMs) {
+    markerThrottleTimer = setTimeout(() => {
+      markerThrottleTimer = null;
+      run();
+    }, minIntervalMs - elapsed);
+  } else {
+    run();
+  }
 }
 
 function busTipKey(b: Bus, color: string): string {
-  const speed = b.speed != null && Number.isFinite(b.speed) ? Math.round(b.speed) : "";
   const age = b.stale ? formatIdleAge(b.fix_age_s) : "";
-  return `${color}|${busDisplayCorridor(b)}|${b.name ?? ""}|${b.toward ?? ""}|${speed}|${isBusParked(b) ? 1 : 0}|${b.plate ?? ""}|${age}`;
+  return `${color}|${busDisplayCorridor(b)}|${b.name ?? ""}|${b.toward ?? ""}|${b.route_name ?? ""}|${b.next_halte ?? ""}|${b.plate ?? ""}|${age}`;
 }
 
 function syncMarkers() {
   if (!map || disposed) return;
-  const current = visibleBuses.value;
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+  const allCurrent = visibleBuses.value;
   const colorMap = corridorColors.value;
+  let currentEntries = Object.entries(allCurrent);
 
+  if (isJakarta.value && !selectedCorridor.value) {
+    const bounds = map.getBounds().pad(0.25);
+    const activeId = props.focusBus?.id;
+    currentEntries = currentEntries.filter(
+      ([id, b]) => id === activeId || bounds.contains([b.lat, b.lng]),
+    );
+  }
+
+  const renderSet = new Set(currentEntries.map(([id]) => id));
   for (const [id, entry] of markers) {
-    if (!current[id]) {
+    if (!renderSet.has(id)) {
       entry.marker.remove();
       markers.delete(id);
     }
   }
-  for (const [id, bus] of Object.entries(current)) {
+  for (const [id, bus] of currentEntries) {
     const color = busColor(bus, colorMap);
-    const deg = bus.heading != null && Number.isFinite(bus.heading) ? Math.round(bus.heading) : 0;
-    const iconKey = `${color}|${deg}|${bus.stale ? 1 : 0}`;
-    const tipKey = busTipKey(bus, color);
+    const compact = isJakarta.value && isTjMikrotransRoute(bus.corridor, bus.vehicle_type);
+    const deg =
+      bus.heading != null && Number.isFinite(bus.heading)
+        ? (((Math.round(bus.heading / 5) * 5) % 360) + 360) % 360
+        : 0;
 
     const entry = markers.get(id);
     if (!entry) {
-      const tip = tooltip(bus, color);
       const marker = L.marker([bus.lat, bus.lng], {
-        icon: arrowIcon(color, deg, bus.stale),
+        icon: arrowIcon(color, deg, bus.stale, compact),
       }).addTo(map);
-      marker.bindTooltip(tip, { opacity: 1 });
-      markers.set(id, { marker, lat: bus.lat, lng: bus.lng, iconKey, tipKey });
+      marker.bindTooltip(
+        () => {
+          const latest = visibleBuses.value[id];
+          if (!latest) return "";
+          return tooltip(latest, busColor(latest, corridorColors.value));
+        },
+        { opacity: 1 },
+      );
+      const openBusRoute = () => {
+        if (!isJakarta.value || props.mode !== "all") return;
+        const latest = visibleBuses.value[id];
+        if (latest?.corridor) {
+          goCorridor(latest.corridor);
+        }
+      };
+      marker.on("dblclick", (e) => {
+        L.DomEvent.stop(e);
+        lastBusTap = null;
+        openBusRoute();
+      });
+      marker.on("click", (e) => {
+        if (!isTouchDevice) return;
+        const now = performance.now();
+        if (lastBusTap && lastBusTap.id === id && now - lastBusTap.at <= 350) {
+          lastBusTap = null;
+          L.DomEvent.stop(e);
+          openBusRoute();
+        } else {
+          lastBusTap = { id, at: now };
+        }
+      });
+      markers.set(id, {
+        marker,
+        lat: bus.lat,
+        lng: bus.lng,
+        color,
+        deg,
+        stale: bus.stale,
+        compact,
+        tipKey: "",
+      });
     } else {
       if (entry.lat !== bus.lat || entry.lng !== bus.lng) {
         entry.marker.setLatLng([bus.lat, bus.lng]);
         entry.lat = bus.lat;
         entry.lng = bus.lng;
       }
-      if (entry.iconKey !== iconKey) {
-        entry.marker.setIcon(arrowIcon(color, deg, bus.stale));
-        entry.iconKey = iconKey;
+      if (entry.color !== color || entry.compact !== compact) {
+        entry.marker.setIcon(arrowIcon(color, deg, bus.stale, compact));
+        entry.color = color;
+        entry.deg = deg;
+        entry.stale = bus.stale;
+        entry.compact = compact;
+      } else if (entry.deg !== deg || entry.stale !== bus.stale) {
+        const arrow = entry.marker.getElement()?.querySelector<HTMLElement>(".bus-arrow");
+        if (arrow) {
+          arrow.style.transform = `rotate(${deg}deg)`;
+          arrow.classList.toggle("stale", bus.stale);
+        } else {
+          entry.marker.setIcon(arrowIcon(color, deg, bus.stale, compact));
+        }
+        entry.deg = deg;
+        entry.stale = bus.stale;
       }
-      if (entry.tipKey !== tipKey) {
-        entry.marker.setTooltipContent(tooltip(bus, color));
-        entry.tipKey = tipKey;
+      if (entry.marker.isTooltipOpen()) {
+        const tipKey = busTipKey(bus, color);
+        if (entry.tipKey !== tipKey) {
+          entry.marker.setTooltipContent(tooltip(bus, color));
+          entry.tipKey = tipKey;
+        }
       }
     }
   }
@@ -620,27 +963,39 @@ async function applyMapStyle(mode: ThemeMode) {
 onMounted(() => {
   disposed = false;
   if (!mapEl.value) return;
+  const initialZoom = isJakarta.value ? 13 : 12;
   map = L.map(mapEl.value, {
     maxZoom: 19,
     zoomControl: false,
     bounceAtZoomLimits: false,
-  }).setView(operator.value.center, 12);
+  }).setView(operator.value.center, initialZoom);
   map.attributionControl?.setPrefix(false);
   map.on("zoomend", syncZoomState);
+  map.on("moveend", () => {
+    if (isJakarta.value) {
+      scheduleSyncMarkers();
+      scheduleSyncStops();
+    }
+  });
   if (effectiveBottomInset() > 0) {
-    setViewWithInset(operator.value.center, 12);
+    setViewWithInset(operator.value.center, initialZoom);
   }
 
   const routesPane = map.createPane("routesPane");
   routesPane.style.zIndex = "410";
   const stopsPane = map.createPane("stopsPane");
   stopsPane.style.zIndex = "420";
+  const activeStopPane = map.createPane("activeStopPane");
+  activeStopPane.style.zIndex = "425";
+  const brtStopsPane = map.createPane("brtStopsPane");
+  brtStopsPane.style.zIndex = "430";
 
   const isTouch =
     typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
   routeRenderer = L.canvas({ pane: "routesPane", padding: 0.5 }).addTo(map);
   routeCasingLayer = L.layerGroup().addTo(map);
   routeLayer = L.layerGroup().addTo(map);
+  activeStopLayer = L.layerGroup().addTo(map);
   stopRenderer = L.canvas({
     pane: "stopsPane",
     padding: 0.5,
@@ -651,9 +1006,11 @@ onMounted(() => {
 
   syncRoutes();
   syncStops();
+  syncActiveStopHighlight();
   syncMarkers();
   syncUserLocation();
   fitSelectedRoute();
+  fitActiveStop();
   syncZoomState();
 
   resizeObserver = new ResizeObserver(() => {
@@ -666,12 +1023,22 @@ onMounted(() => {
   resizeObserver.observe(mapEl.value);
 
   const initialTheme = theme.value;
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onMapVisibilityChange);
+  }
   void loadMapStyle(initialTheme)
     .then((style) => {
       if (!map || disposed) return;
       glLayer = maplibreGL({
         style,
-        pixelRatio: typeof window !== "undefined" ? Math.min(window.devicePixelRatio || 1, 2) : 1,
+        pixelRatio:
+          typeof window !== "undefined"
+            ? Math.min(window.devicePixelRatio || 1, isLowEndDevice ? 1.25 : isTouchDevice ? 1.5 : 2)
+            : 1,
+        canvasContextAttributes: {
+          antialias: !(isLowEndDevice || isTouchDevice),
+        },
+        fadeDuration: isLowEndDevice ? 0 : 150,
         attributionControl: {
           customAttribution:
             '&copy; <a href="https://openfreemap.org" target="_blank" rel="noopener">OpenFreeMap</a> &middot; <a href="https://www.openmaptiles.org/" target="_blank" rel="noopener">OpenMapTiles</a> &middot; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OSM</a>',
@@ -687,11 +1054,23 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposed = true;
+  if (typeof document !== "undefined") {
+    document.removeEventListener("visibilitychange", onMapVisibilityChange);
+  }
+  if (markerThrottleTimer !== null) {
+    clearTimeout(markerThrottleTimer);
+    markerThrottleTimer = null;
+  }
   if (markerRafId !== null) {
     cancelAnimationFrame(markerRafId);
     markerRafId = null;
   }
+  if (stopRafId !== null) {
+    cancelAnimationFrame(stopRafId);
+    stopRafId = null;
+  }
   pendingFocusStopId = null;
+  lastBusTap = null;
   cancelPopupClose();
   hoveredPopupMarker = null;
   pinnedPopupMarker = null;
@@ -702,10 +1081,12 @@ onBeforeUnmount(() => {
   stopMarkers.clear();
   userLayer?.clearLayers();
   stopLayer?.clearLayers();
+  activeStopLayer?.clearLayers();
   routeLayer?.clearLayers();
   routeCasingLayer?.clearLayers();
   userLayer = undefined;
   stopLayer = undefined;
+  activeStopLayer = undefined;
   stopRenderer = undefined;
   routeLayer = undefined;
   routeCasingLayer = undefined;
@@ -724,13 +1105,26 @@ watch(theme, (next) => {
 
 watch(operator, (op) => {
   fittedCode = null;
+  fittedStopId = null;
   pendingFocusStopId = null;
-  if (map) setViewWithInset(op.center, 12);
+  if (map) setViewWithInset(op.center, op.pref === "3101" ? 13 : 12);
 });
 
 watch([visibleCorridorLines, selectedCorridor, () => props.mode], () => {
   syncRoutes();
   fitSelectedRoute();
+});
+watch(focusedTjRoute, () => {
+  syncRoutes();
+  syncStops();
+  scheduleSyncMarkers();
+  fitSelectedRoute();
+});
+watch([() => props.mode, () => props.activeStopId, selectedStop], () => {
+  if (props.mode !== "stop") fittedStopId = null;
+  syncStops();
+  syncActiveStopHighlight();
+  fitActiveStop();
 });
 watch(
   [visibleStops, selectedCorridor, corridorColors, corridors, hideCombinedForCurrentCity, () => props.mode],
@@ -743,6 +1137,12 @@ watch(
 watch(hideCombinedForCurrentCity, () => {
   map?.closePopup();
 });
+watch([showMainBrt, showNbrtLintas, showMikrotrans, showTransJabodetabek, showTransBandara, showRoyaltrans], () => {
+  syncRoutes();
+  syncStops();
+  scheduleSyncMarkers();
+});
+watch(showRouteLines, syncRoutes);
 watch(userLocation, syncUserLocation, { deep: true });
 watch(locationPanSeq, (seq) => {
   if (seq > 0 && map && userLocation.value) {
@@ -756,8 +1156,16 @@ watch(
   () => props.focusBus,
   (focus) => {
     if (!map || !focus) return;
-    const entry = markers.get(focus.id);
-    if (!entry) return;
+    let entry = markers.get(focus.id);
+    if (!entry) {
+      const bus = visibleBuses.value[focus.id] ?? store.buses[focus.id];
+      if (!bus) return;
+      setViewWithInset([bus.lat, bus.lng], Math.max(map.getZoom(), 16));
+      syncMarkers();
+      entry = markers.get(focus.id);
+      entry?.marker.openTooltip();
+      return;
+    }
     setViewWithInset(entry.marker.getLatLng(), Math.max(map.getZoom(), 16));
     entry.marker.openTooltip();
   },
@@ -766,10 +1174,22 @@ watch(
   () => props.focusStop,
   (focus) => {
     if (!map || !focus) return;
-    const marker = stopMarkers.get(focus.id);
+    let marker = stopMarkers.get(focus.id);
     if (!marker) {
-      pendingFocusStopId = focus.id;
-      return;
+      const key = focus.id.toLowerCase();
+      const target =
+        visibleStops.value.find((st) => st.sh_id.toLowerCase() === key) ??
+        tjAllStops.value.find((st) => st.sh_id.toLowerCase() === key) ??
+        stops.value.find((st) => st.sh_id.toLowerCase() === key);
+      if (target) {
+        setViewWithInset([target.lat, target.lng], Math.max(map.getZoom(), 15));
+        syncStops();
+        marker = stopMarkers.get(focus.id) ?? stopMarkers.get(target.sh_id);
+      }
+      if (!marker) {
+        pendingFocusStopId = focus.id;
+        return;
+      }
     }
     pendingFocusStopId = null;
     setViewWithInset(marker.getLatLng(), Math.max(map.getZoom(), 15));
@@ -990,20 +1410,39 @@ watch(
 </style>
 
 <style>
-.bus-arrow-icon {
+.tj-brt-stop-icon {
   background: transparent;
   border: none;
-}
-.bus-arrow {
-  width: 34px;
-  height: 34px;
   display: flex;
   align-items: center;
   justify-content: center;
+  cursor: pointer;
+}
+.tj-brt-stop-sq {
+  box-sizing: border-box;
+  background: #ffffff;
+  border-style: solid;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+}
+.bus-arrow-icon {
+  background: transparent;
+  border: none;
+  pointer-events: none;
+}
+.bus-arrow {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
   filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.65));
 }
 .bus-arrow svg {
+  pointer-events: none;
   transition: transform 120ms ease;
+}
+.bus-arrow svg path {
+  pointer-events: auto;
+  cursor: pointer;
 }
 @media (hover: hover) {
   .bus-arrow-icon:hover .bus-arrow svg {

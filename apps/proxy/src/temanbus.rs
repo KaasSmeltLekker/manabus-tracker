@@ -106,6 +106,9 @@ impl RawTemanBus {
             passenger: None,
             new_shel_t: self.new_shel_t,
             old_shel_t: self.old_shel_t,
+            color: None,
+            route_name: None,
+            vehicle_type: None,
         })
     }
 }

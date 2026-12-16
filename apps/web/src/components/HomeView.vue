@@ -323,7 +323,7 @@ function warmCity(city: CityId) {
   flex-shrink: 0;
 }
 .home-wordmark {
-  font-family: "Montserrat", "DM Sans", system-ui, sans-serif;
+  font-family: "Montserrat", "Noto Sans", system-ui, sans-serif;
   font-size: 1.25rem;
   font-weight: 700;
   line-height: 1.15;

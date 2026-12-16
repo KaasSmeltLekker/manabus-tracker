@@ -1,6 +1,6 @@
 # ManaBus? (`manabus-tracker`)
 
-Tracker bus kota realtime menggunakan API milik MitraDarat dan lain-lain. (Untuk dukungan di kota lain akan ditambah kedepannya).
+Tracker bus realtime menggunakan API milik MitraDarat, TransJakarta, dan lain-lainnya (Untuk dukungan di kota lain akan ditambah kedepannya).
 
 ```
 manabus-tracker/
@@ -9,5 +9,5 @@ manabus-tracker/
 │  └─ proxy/         Backend Rust (axum + socketioxide + rust_socketio)
 ├─ ops/              docker-compose, Dockerfile, config Nginx
 ├─ docs/             Dokumentasi Public REST API
-└─ scripts/          Skrip bantu
+└─ scripts/          Help script
 ```

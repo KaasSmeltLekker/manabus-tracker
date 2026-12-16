@@ -2,7 +2,7 @@ import { markRaw } from "vue";
 import { acceptHMRUpdate, defineStore } from "pinia";
 import { io, type Socket } from "socket.io-client";
 import { SOCKET_BASE, apiUrl } from "../config";
-import { approxMeters, projectPointOnLineRange, projectStopToLine } from "./polylineUtils";
+import { approxMeters, decodePolyline, projectPointOnLineRange, projectStopToLine } from "./polylineUtils";
 import {
   type Bus,
   type BusStop,
@@ -741,6 +741,320 @@ function mergeCombinedStops(
 }
 
 const HIDE_COMBINED_STORAGE_KEY = "manabus.hideCombined.v1";
+const SHOW_MAIN_BRT_STORAGE_KEY = "manabus.showMainBrt.v1";
+const SHOW_NBRT_LINTAS_STORAGE_KEY = "manabus.showNbrtLintas.v1";
+const SHOW_MIKROTRANS_STORAGE_KEY = "manabus.showMikrotrans.v1";
+const SHOW_TRANSJABODETABEK_STORAGE_KEY = "manabus.showTransJabodetabek.v1";
+const SHOW_TRANSBANDARA_STORAGE_KEY = "manabus.showTransBandara.v1";
+const SHOW_ROYALTRANS_STORAGE_KEY = "manabus.showRoyaltrans.v1";
+const SHOW_ROUTE_LINES_STORAGE_KEY = "manabus.showRouteLines.v1";
+
+function loadBoolStorage(key: string, defaultVal = false): boolean {
+  if (typeof localStorage === "undefined") return defaultVal;
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw === null) return defaultVal;
+    return raw === "1";
+  } catch {
+    return defaultVal;
+  }
+}
+
+function saveBoolStorage(key: string, val: boolean): void {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(key, val ? "1" : "0");
+    }
+  } catch {
+  }
+}
+
+export interface TjStopArrival {
+  bus_id: string;
+  bus_name: string;
+  corridor: string;
+  color: string;
+  eta_minutes: number;
+  is_arriving_now: boolean;
+  distance_m: number;
+  segment_text: string;
+  destination?: string | null;
+  speed_kmh?: number | null;
+}
+
+export interface FocusedTjRoute {
+  code: string;
+  name: string;
+  desc: string;
+  color: string;
+  isMikrotrans?: boolean;
+  segments: [number, number][][];
+  stops: BusStop[];
+}
+
+const TJ_BRT_CORE_SET = new Set([
+  "1",
+  "2",
+  "3",
+  "4",
+  "5",
+  "6",
+  "7",
+  "8",
+  "9",
+  "10",
+  "11",
+  "12",
+  "13",
+  "14",
+]);
+
+export function isMainBrtCorridor(code?: string | null): boolean {
+  if (!code) return false;
+  return TJ_BRT_CORE_SET.has(code.trim().toUpperCase());
+}
+
+export function isTjMikrotransRoute(
+  code?: string | null,
+  vehicleTypeOrDesc?: string | null,
+): boolean {
+  const vt = vehicleTypeOrDesc?.toLowerCase().trim() ?? "";
+  if (vt === "mikro" || vt.includes("mikrotrans") || vt.includes("jaklingko")) return true;
+  return (code?.trim().toUpperCase() ?? "").startsWith("JAK");
+}
+
+export function isTjTransBandaraRoute(code?: string | null): boolean {
+  if (!code) return false;
+  return /^SH\d/i.test(code.trim());
+}
+
+const TJ_ROYALTRANS_SET = new Set([
+  "1K",
+  "1T",
+  "1U",
+  "6P",
+  "B13",
+  "B14",
+  "D31",
+  "D32",
+  "S12",
+  "S13",
+  "S14",
+  "S31",
+]);
+
+export function isTjRoyaltransRoute(
+  code?: string | null,
+  vehicleTypeOrDesc?: string | null,
+): boolean {
+  const vt = vehicleTypeOrDesc?.toLowerCase() ?? "";
+  if (vt.includes("royaltrans")) return true;
+  if (!code) return false;
+  return TJ_ROYALTRANS_SET.has(code.trim().toUpperCase());
+}
+
+export function isTjTransJabodetabekRoute(code?: string | null): boolean {
+  if (!code) return false;
+  const norm = code.trim().toUpperCase();
+  if (/^SH\d/.test(norm)) return false;
+  return /^[STDBP]\d/.test(norm);
+}
+
+export function tjRouteCategoryLabel(code?: string | null, desc?: string | null): string {
+  if (isMainBrtCorridor(code)) return "BRT";
+  if (isTjMikrotransRoute(code, desc)) return "MikroTrans";
+  if (isTjTransBandaraRoute(code)) return "TransBandara";
+  if (isTjRoyaltransRoute(code, desc)) return "Royaltrans";
+  if (isTjTransJabodetabekRoute(code)) return "TransJabodetabek";
+  const lower = (desc ?? "").trim().toLowerCase();
+  if (lower === "brt" || lower === "lintas") return "Lintas BRT";
+  if (lower === "bus wisata" || lower === "wisata") return "Bus Wisata";
+  return "Non-BRT";
+}
+
+export function isTjVisibleInOverview(
+  code: string | null | undefined,
+  vehicleTypeOrDesc: string | null | undefined,
+  showMainBrt: boolean,
+  showNbrtLintas: boolean,
+  showMikrotrans: boolean,
+  showTransJabodetabek: boolean,
+  showTransBandara: boolean,
+  showRoyaltrans = false,
+): boolean {
+  if (isMainBrtCorridor(code)) return showMainBrt;
+  if (isTjMikrotransRoute(code, vehicleTypeOrDesc)) return showMikrotrans;
+  if (isTjTransBandaraRoute(code)) return showTransBandara;
+  if (isTjRoyaltransRoute(code, vehicleTypeOrDesc)) return showRoyaltrans;
+  if (isTjTransJabodetabekRoute(code)) return showTransJabodetabek;
+  return showNbrtLintas;
+}
+
+const tjRouteCache = new Map<string, FocusedTjRoute>();
+let tjNetworkPromise: Promise<void> | null = null;
+let tjNetworkPollTimer: ReturnType<typeof setTimeout> | null = null;
+let tjNetworkPollAttempts = 0;
+
+function cancelTjNetworkPoll(): void {
+  if (tjNetworkPollTimer !== null) {
+    clearTimeout(tjNetworkPollTimer);
+    tjNetworkPollTimer = null;
+  }
+}
+
+function normalizeTjSearchCode(raw: string): string {
+  const upper = raw.trim().toUpperCase();
+  const jak = upper.match(/^JAK[\s.]?(\d+[A-Z]?)$/);
+  if (jak) return `JAK.${jak[1]}`;
+  return upper;
+}
+
+export function tjRouteToCorridor(r: FocusedTjRoute, via?: string): Corridor {
+  return markRaw({
+    id: r.code,
+    kor: r.code,
+    route_name: r.name || `Koridor ${r.code}`,
+    via: via ?? null,
+    color: r.color,
+    pref: "3101",
+  });
+}
+
+function buildTjBrtCorridors(routes: FocusedTjRoute[]): Corridor[] {
+  return routes
+    .filter((r) => isMainBrtCorridor(r.code))
+    .sort((a, b) => Number(a.code) - Number(b.code))
+    .map((r) => tjRouteToCorridor(r, tjRouteCategoryLabel(r.code, r.desc)));
+}
+
+function parseTjRoutePayload(
+  data: unknown,
+  fallbackCode: string,
+  fallbackColor?: string,
+): FocusedTjRoute | null {
+  if (!data || typeof data !== "object") return null;
+  const obj = data as Record<string, unknown>;
+  const code = String(obj.code || fallbackCode).trim().toUpperCase();
+  if (!code) return null;
+  const desc = String(obj.category || "");
+  const isMikrotrans = desc === "mikro" || isTjMikrotransRoute(code, desc);
+  const color =
+    normalizeColor(typeof obj.color === "string" ? obj.color : undefined) ??
+    normalizeColor(fallbackColor) ??
+    "#00609C";
+  const polylines = Array.isArray(obj.polylines)
+    ? obj.polylines.filter((p): p is string => typeof p === "string")
+    : [];
+  const segments = polylines
+    .map((enc) => decodePolyline(enc))
+    .filter((pts) => pts.length >= 2);
+  const rawStops = Array.isArray(obj.stops) ? (obj.stops as Record<string, unknown>[]) : [];
+  const stops: BusStop[] = [];
+  for (const r of rawStops) {
+    if (!r || typeof r !== "object") continue;
+    const lat = Number(r.lat);
+    const lng = Number(r.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) continue;
+    const stopId = String(r.id ?? "").trim();
+    const stopName = String(r.name ?? "").trim();
+    if (!stopId || !stopName) continue;
+    const kor = String(r.corridor ?? code).trim().toUpperCase();
+    const stopColor =
+      normalizeColor(typeof r.color === "string" ? r.color : undefined) ?? color;
+    stops.push(
+      markRaw({
+        sh_id: stopId,
+        sh_name: stopName,
+        lat,
+        lng,
+        kor,
+        corridors: [kor],
+        corridorColors: [stopColor],
+        color: stopColor,
+        toward: "",
+        isHalte: r.is_hub === true,
+      }),
+    );
+  }
+  return markRaw({
+    code,
+    name: String(obj.name || code),
+    desc,
+    color,
+    isMikrotrans,
+    segments,
+    stops,
+  });
+}
+
+function parseTjNetworkStops(rawStops: unknown): BusStop[] {
+  if (!Array.isArray(rawStops)) return [];
+  const out: BusStop[] = [];
+  for (const item of rawStops) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const lat = Number(obj.lat);
+    const lng = Number(obj.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) continue;
+    const sh_id = String(obj.id ?? "").trim();
+    const sh_name = String(obj.name ?? "").trim();
+    if (!sh_id || !sh_name) continue;
+    const corridors = Array.isArray(obj.corridors)
+      ? obj.corridors.map((c) => String(c ?? "").trim().toUpperCase()).filter(Boolean)
+      : [];
+    const corridorColors = Array.isArray(obj.corridor_colors)
+      ? obj.corridor_colors.map((c) => normalizeColor(String(c ?? "")) ?? "#00609C")
+      : [];
+    const kor = String(obj.primary_corridor ?? corridors[0] ?? "").trim().toUpperCase();
+    const color =
+      normalizeColor(typeof obj.color === "string" ? obj.color : undefined) ??
+      corridorColors[0] ??
+      "#00609C";
+    out.push(
+      markRaw({
+        sh_id,
+        sh_name,
+        lat,
+        lng,
+        kor,
+        corridors: corridors.length > 0 ? corridors : kor ? [kor] : [],
+        corridorColors: corridorColors.length > 0 ? corridorColors : [color],
+        color,
+        toward: "",
+        isHalte: obj.is_hub === true,
+      }),
+    );
+  }
+  return out;
+}
+
+function enrichTjStops(routeStops: BusStop[], allStops: BusStop[]): BusStop[] {
+  if (routeStops.length === 0 || allStops.length === 0) return routeStops;
+  const byId = new Map<string, BusStop>();
+  for (const st of allStops) {
+    byId.set(st.sh_id, st);
+  }
+  return routeStops.map((st) => {
+    const full = byId.get(st.sh_id);
+    if (!full) return st;
+    return markRaw({
+      ...st,
+      corridors: full.corridors.length > 0 ? full.corridors : st.corridors,
+      corridorColors: full.corridorColors.length > 0 ? full.corridorColors : st.corridorColors,
+      isHalte: full.isHalte,
+    });
+  });
+}
+
+function tjRouteToCorridorLine(route: FocusedTjRoute): CorridorLine {
+  return {
+    code: route.code,
+    name: route.name || route.code,
+    via: route.desc || null,
+    color: route.color,
+    segments: route.segments,
+  };
+}
 
 function loadHideCombinedByPref(): Record<string, boolean> {
   if (typeof localStorage === "undefined") return {};
@@ -781,6 +1095,21 @@ export const useBusStore = defineStore("buses", {
     loadedPref: null as string | null,
     selectedCorridor: null as string | null,
     hideCombinedByPref: loadHideCombinedByPref(),
+    showMainBrt: loadBoolStorage(SHOW_MAIN_BRT_STORAGE_KEY, true),
+    showNbrtLintas: loadBoolStorage(SHOW_NBRT_LINTAS_STORAGE_KEY),
+    showMikrotrans: loadBoolStorage(SHOW_MIKROTRANS_STORAGE_KEY),
+    showTransJabodetabek: loadBoolStorage(SHOW_TRANSJABODETABEK_STORAGE_KEY),
+    showTransBandara: loadBoolStorage(SHOW_TRANSBANDARA_STORAGE_KEY),
+    showRoyaltrans: loadBoolStorage(SHOW_ROYALTRANS_STORAGE_KEY),
+    showRouteLines: loadBoolStorage(SHOW_ROUTE_LINES_STORAGE_KEY, true),
+    tjAllRoutes: [] as FocusedTjRoute[],
+    tjAllStops: [] as BusStop[],
+    tjNetworkReady: false,
+    focusedTjRoute: null as FocusedTjRoute | null,
+    loadingTjRoute: false,
+    selectedStopId: null as string | null,
+    tjStopArrivals: [] as TjStopArrival[],
+    loadingTjStopArrivals: false,
     trackingLocation: false,
     refreshingLocation: false,
     userLocation: null as UserLocation | null,
@@ -799,6 +1128,12 @@ export const useBusStore = defineStore("buses", {
 
   getters: {
     operator: (s) => OPERATORS.find((o) => o.pref === s.pref) ?? OPERATORS[0],
+    selectedStop(s): BusStop | null {
+      const id = s.selectedStopId?.toLowerCase();
+      if (!id) return null;
+      const list = s.pref === "3101" ? s.tjAllStops : s.stops;
+      return list.find((st) => st.sh_id.toLowerCase() === id) ?? null;
+    },
     combinedTrackingConfig: (s): CombinedTrackingConfig | null => combinedTrackingForPref(s.pref),
     hideCombinedForCurrentCity: (s): boolean =>
       Boolean(combinedTrackingForPref(s.pref) && s.hideCombinedByPref[s.pref]),
@@ -829,6 +1164,22 @@ export const useBusStore = defineStore("buses", {
       const hidden = this.hiddenCombinedCorridorKeys;
       return Object.values(this.buses).filter((b) => {
         if (b.stale) return false;
+        if (
+          this.pref === "3101" &&
+          !this.selectedCorridor &&
+          !isTjVisibleInOverview(
+            b.corridor,
+            b.vehicle_type,
+            this.showMainBrt,
+            this.showNbrtLintas,
+            this.showMikrotrans,
+            this.showTransJabodetabek,
+            this.showTransBandara,
+            this.showRoyaltrans,
+          )
+        ) {
+          return false;
+        }
         if (hidden.size === 0 || !b.corridor) return true;
         const raw = b.corridor.trim().toUpperCase();
         const tracked = trackingCorridorKey(raw, this.pref);
@@ -840,6 +1191,22 @@ export const useBusStore = defineStore("buses", {
       const hidden = this.hiddenCombinedCorridorKeys;
       return Object.values(this.buses).filter((b) => {
         if (!b.stale) return false;
+        if (
+          this.pref === "3101" &&
+          !this.selectedCorridor &&
+          !isTjVisibleInOverview(
+            b.corridor,
+            b.vehicle_type,
+            this.showMainBrt,
+            this.showNbrtLintas,
+            this.showMikrotrans,
+            this.showTransJabodetabek,
+            this.showTransBandara,
+            this.showRoyaltrans,
+          )
+        ) {
+          return false;
+        }
         if (hidden.size === 0 || !b.corridor) return true;
         const raw = b.corridor.trim().toUpperCase();
         const tracked = trackingCorridorKey(raw, this.pref);
@@ -848,6 +1215,20 @@ export const useBusStore = defineStore("buses", {
       }).length;
     },
     totalCount(): number {
+      if (this.pref === "3101" && !this.selectedCorridor) {
+        return Object.values(this.buses).filter((b) =>
+          isTjVisibleInOverview(
+            b.corridor,
+            b.vehicle_type,
+            this.showMainBrt,
+            this.showNbrtLintas,
+            this.showMikrotrans,
+            this.showTransJabodetabek,
+            this.showTransBandara,
+            this.showRoyaltrans,
+          ),
+        ).length;
+      }
       const hidden = this.hiddenCombinedCorridorKeys;
       if (hidden.size === 0) return Object.keys(this.buses).length;
       return Object.values(this.buses).filter((b) => {
@@ -875,6 +1256,15 @@ export const useBusStore = defineStore("buses", {
     },
     corridorColors: (s): Record<string, string> => {
       const map: Record<string, string> = {};
+      if (s.pref === "3101") {
+        for (const r of s.tjAllRoutes) {
+          const upper = r.code.trim().toUpperCase();
+          if (!upper) continue;
+          map[upper] = r.color;
+          map[compactCode(upper)] = r.color;
+        }
+        return map;
+      }
       for (const c of s.corridors) {
         const color = normalizeColor(c.color);
         if (!color) continue;
@@ -929,6 +1319,37 @@ export const useBusStore = defineStore("buses", {
       return counts;
     },
     visibleBuses(s): Record<string, Bus> {
+      if (s.pref === "3101") {
+        const target = s.selectedCorridor?.trim().toUpperCase() ?? "";
+        const arrivalBusIds =
+          !target && s.selectedStopId && s.tjStopArrivals.length > 0
+            ? new Set(s.tjStopArrivals.map((a) => a.bus_id))
+            : null;
+        const filtered: Record<string, Bus> = {};
+        for (const [id, b] of Object.entries(s.buses)) {
+          const code = b.corridor?.trim().toUpperCase() ?? "";
+          if (target) {
+            if (code && sameCorridorCode(code, target)) {
+              filtered[id] = b;
+            }
+          } else if (
+            arrivalBusIds?.has(id) ||
+            isTjVisibleInOverview(
+              b.corridor,
+              b.vehicle_type,
+              s.showMainBrt,
+              s.showNbrtLintas,
+              s.showMikrotrans,
+              s.showTransJabodetabek,
+              s.showTransBandara,
+              s.showRoyaltrans,
+            )
+          ) {
+            filtered[id] = b;
+          }
+        }
+        return filtered;
+      }
       const hidden = this.hiddenCombinedCorridorKeys;
       const isBusHidden = (b: Bus): boolean => {
         if (hidden.size === 0 || !b.corridor) return false;
@@ -959,6 +1380,32 @@ export const useBusStore = defineStore("buses", {
       return filtered;
     },
     visibleStops(s): BusStop[] {
+      if (s.pref === "3101") {
+        const target = s.selectedCorridor?.trim().toUpperCase() ?? "";
+        if (target) {
+          if (s.focusedTjRoute && sameCorridorCode(s.focusedTjRoute.code, target)) {
+            return enrichTjStops(s.focusedTjRoute.stops, s.tjAllStops);
+          }
+          return s.tjAllStops.filter((st) =>
+            st.corridors.some((c) => sameCorridorCode(c, target)),
+          );
+        }
+        return s.tjAllStops.filter((st) => {
+          if (s.selectedStopId && st.sh_id === s.selectedStopId) return true;
+          return st.corridors.some((c) =>
+            isTjVisibleInOverview(
+              c,
+              undefined,
+              s.showMainBrt,
+              s.showNbrtLintas,
+              s.showMikrotrans,
+              s.showTransJabodetabek,
+              s.showTransBandara,
+              s.showRoyaltrans,
+            ),
+          );
+        });
+      }
       const cfg = this.combinedTrackingConfig;
       const hidden = this.hiddenCombinedCorridorKeys;
       if (!s.selectedCorridor) {
@@ -1093,6 +1540,47 @@ export const useBusStore = defineStore("buses", {
       return lines;
     },
     visibleCorridorLines(): CorridorLine[] {
+      if (this.pref === "3101") {
+        const target = this.selectedCorridor?.trim().toUpperCase() ?? "";
+        if (target) {
+          if (
+            this.focusedTjRoute &&
+            sameCorridorCode(this.focusedTjRoute.code, target) &&
+            this.focusedTjRoute.segments.length > 0
+          ) {
+            return [tjRouteToCorridorLine(this.focusedTjRoute)];
+          }
+          const summary = this.tjAllRoutes.find(
+            (r) => sameCorridorCode(r.code, target) && r.segments.length > 0,
+          );
+          return summary ? [tjRouteToCorridorLine(summary)] : [];
+        }
+        const baseRoutes = this.tjAllRoutes.filter(
+          (r) =>
+            r.segments.length > 0 &&
+            isTjVisibleInOverview(
+              r.code,
+              r.desc,
+              this.showMainBrt,
+              this.showNbrtLintas,
+              this.showMikrotrans,
+              this.showTransJabodetabek,
+              this.showTransBandara,
+              this.showRoyaltrans,
+            ),
+        );
+        const others: CorridorLine[] = [];
+        const mainBrt: CorridorLine[] = [];
+        for (let i = baseRoutes.length - 1; i >= 0; i--) {
+          const route = baseRoutes[i];
+          if (TJ_BRT_CORE_SET.has(route.code)) {
+            mainBrt.push(tjRouteToCorridorLine(route));
+          } else {
+            others.push(tjRouteToCorridorLine(route));
+          }
+        }
+        return [...others, ...mainBrt];
+      }
       const lines: CorridorLine[] = this.corridorLines;
       if (!this.selectedCorridor) {
         return lines;
@@ -1342,6 +1830,19 @@ export const useBusStore = defineStore("buses", {
     },
 
     setSelectedCorridor(code: string | null) {
+      if (this.pref === "3101") {
+        if (code === null) {
+          this.selectedCorridor = null;
+          this.focusedTjRoute = null;
+          return;
+        }
+        const norm = normalizeTjSearchCode(code);
+        if (this.selectedCorridor !== norm) {
+          this.selectedCorridor = norm;
+        }
+        void this.loadTjRoute(norm, undefined, { toggle: false });
+        return;
+      }
       if (code === null) {
         this.selectedCorridor = null;
         return;
@@ -1396,6 +1897,7 @@ export const useBusStore = defineStore("buses", {
         visibilityHandler = () => {
           if (document.visibilityState === "visible") {
             refreshLiveState();
+            this.busesVersion++;
           }
         };
         document.addEventListener("visibilitychange", visibilityHandler);
@@ -1419,18 +1921,40 @@ export const useBusStore = defineStore("buses", {
         this.busesVersion++;
         this.lastUpdateAt = now;
       });
+      socket.on("buses_batch", (list: Omit<Bus, "receivedAt">[]) => {
+        if (!Array.isArray(list) || list.length === 0) return;
+        const now = Date.now();
+        let changed = false;
+        for (const b of list) {
+          if (b.pref !== this.pref) continue;
+          changed = true;
+          if (b.fix_age_s > DROP_AFTER_S) {
+            delete this.buses[b.id];
+          } else {
+            this.buses[b.id] = markRaw({ ...b, receivedAt: now });
+          }
+        }
+        if (changed) {
+          if (typeof document === "undefined" || document.visibilityState !== "hidden") {
+            this.busesVersion++;
+          }
+          this.lastUpdateAt = now;
+        }
+      });
       socket.on("bus", (b: Omit<Bus, "receivedAt">) => {
         if (b.pref !== this.pref) return;
+        const isVisible =
+          typeof document === "undefined" || document.visibilityState !== "hidden";
         if (b.fix_age_s > DROP_AFTER_S) {
           if (b.id in this.buses) {
             delete this.buses[b.id];
-            this.busesVersion++;
+            if (isVisible) this.busesVersion++;
           }
           return;
         }
         const now = Date.now();
         this.buses[b.id] = markRaw({ ...b, receivedAt: now });
-        this.busesVersion++;
+        if (isVisible) this.busesVersion++;
         this.lastUpdateAt = now;
       });
 
@@ -1447,6 +1971,10 @@ export const useBusStore = defineStore("buses", {
     },
 
     prefetchCity(pref: string) {
+      if (pref === "3101") {
+        void this.fetchTjNetwork();
+        return;
+      }
       if (this.pref === pref && this.loadedPref === pref) return;
       if (!cityCache.has(pref)) {
         const stored = readStoredCity(pref);
@@ -1498,7 +2026,7 @@ export const useBusStore = defineStore("buses", {
 
     loadCity(pref: string) {
       if (pref !== this.pref) {
-        if (this.corridors.length > 0 && this.stops.length > 0) {
+        if (this.corridors.length > 0 && this.stops.length > 0 && this.pref !== "3101") {
           cityCache.set(this.pref, {
             corridors: this.corridors,
             corridorGroups: this.corridorGroups,
@@ -1514,7 +2042,25 @@ export const useBusStore = defineStore("buses", {
         this.busesVersion++;
         this.loadingLegs = {};
         this.selectedCorridor = null;
+        this.selectedStopId = null;
+        this.tjStopArrivals = [];
+        this.loadingTjStopArrivals = false;
+        cancelTjNetworkPoll();
+        this.focusedTjRoute = null;
+        this.loadingTjRoute = false;
         this.socket?.emit("subscribe", pref);
+        if (pref === "3101") {
+          this.corridors = buildTjBrtCorridors(this.tjAllRoutes);
+          this.corridorGroups = [];
+          this.stops = this.tjAllStops;
+          this.legStops = {};
+          this.customOrderLegs = {};
+          this.loadingCorridors = this.corridors.length === 0 && !this.tjNetworkReady;
+          this.loadedPref = pref;
+          void this.fetchSiteConfig(pref);
+          void this.fetchTjNetwork();
+          return;
+        }
         const memCached = cityCache.get(pref);
         if (memCached) {
           this.corridors = memCached.corridors;
@@ -1536,6 +2082,16 @@ export const useBusStore = defineStore("buses", {
       }
       if (this.siteConfigPref !== pref) {
         void this.fetchSiteConfig(pref);
+      }
+      if (pref === "3101") {
+        if (this.corridors.length === 0 && this.tjAllRoutes.length > 0) {
+          this.corridors = buildTjBrtCorridors(this.tjAllRoutes);
+          this.stops = this.tjAllStops;
+        }
+        this.loadingCorridors = this.corridors.length === 0 && !this.tjNetworkReady;
+        this.loadedPref = pref;
+        void this.fetchTjNetwork();
+        return;
       }
       if (this.loadedPref !== pref) {
         const stored = readStoredCity(pref);
@@ -1665,6 +2221,184 @@ export const useBusStore = defineStore("buses", {
       this.locationError = null;
     },
 
+    toggleShowMainBrt() {
+      this.showMainBrt = !this.showMainBrt;
+      saveBoolStorage(SHOW_MAIN_BRT_STORAGE_KEY, this.showMainBrt);
+      this.busesVersion++;
+    },
+
+    toggleShowNbrtLintas() {
+      this.showNbrtLintas = !this.showNbrtLintas;
+      saveBoolStorage(SHOW_NBRT_LINTAS_STORAGE_KEY, this.showNbrtLintas);
+      this.busesVersion++;
+    },
+
+    toggleShowMikrotrans() {
+      this.showMikrotrans = !this.showMikrotrans;
+      saveBoolStorage(SHOW_MIKROTRANS_STORAGE_KEY, this.showMikrotrans);
+      this.busesVersion++;
+    },
+
+    toggleShowTransJabodetabek() {
+      this.showTransJabodetabek = !this.showTransJabodetabek;
+      saveBoolStorage(SHOW_TRANSJABODETABEK_STORAGE_KEY, this.showTransJabodetabek);
+      this.busesVersion++;
+    },
+
+    toggleShowTransBandara() {
+      this.showTransBandara = !this.showTransBandara;
+      saveBoolStorage(SHOW_TRANSBANDARA_STORAGE_KEY, this.showTransBandara);
+      this.busesVersion++;
+    },
+
+    toggleShowRoyaltrans() {
+      this.showRoyaltrans = !this.showRoyaltrans;
+      saveBoolStorage(SHOW_ROYALTRANS_STORAGE_KEY, this.showRoyaltrans);
+      this.busesVersion++;
+    },
+
+    toggleShowRouteLines() {
+      this.showRouteLines = !this.showRouteLines;
+      saveBoolStorage(SHOW_ROUTE_LINES_STORAGE_KEY, this.showRouteLines);
+    },
+
+    async fetchTjNetwork(force = false) {
+      if (!force && this.tjNetworkReady && this.tjAllRoutes.length > 0) return;
+      if (tjNetworkPromise) return tjNetworkPromise;
+      tjNetworkPromise = (async () => {
+        try {
+          const resp = await fetch(apiUrl("/api/network?pref=3101"), {
+            cache: force ? "no-store" : "no-cache",
+          });
+          if (!resp.ok) return;
+          const json = await resp.json();
+          const rawRoutes = Array.isArray(json?.routes) ? (json.routes as unknown[]) : [];
+          const routes: FocusedTjRoute[] = [];
+          for (const row of rawRoutes) {
+            const rawCode =
+              row && typeof row === "object"
+                ? String((row as Record<string, unknown>).code ?? "")
+                : "";
+            const parsed = parseTjRoutePayload(row, rawCode);
+            if (parsed) routes.push(parsed);
+          }
+          const stops = parseTjNetworkStops(json?.stops);
+          const ready = Boolean(json?.ready);
+          this.tjAllRoutes = routes;
+          this.tjAllStops = stops;
+          this.tjNetworkReady = ready;
+          if (this.pref === "3101") {
+            this.corridors = buildTjBrtCorridors(routes);
+            this.stops = stops;
+            this.loadingCorridors = !ready && this.corridors.length === 0;
+          }
+          this.busesVersion++;
+
+          cancelTjNetworkPoll();
+          if (!ready && this.pref === "3101" && tjNetworkPollAttempts < 10) {
+            tjNetworkPollAttempts++;
+            tjNetworkPollTimer = setTimeout(() => {
+              tjNetworkPollTimer = null;
+              if (this.pref === "3101" && !this.tjNetworkReady) {
+                void this.fetchTjNetwork(true);
+              }
+            }, 2500);
+          } else if (ready) {
+            tjNetworkPollAttempts = 0;
+          }
+        } catch {
+        } finally {
+          tjNetworkPromise = null;
+        }
+      })();
+      return tjNetworkPromise;
+    },
+
+    clearTjRoute() {
+      this.focusedTjRoute = null;
+      this.busesVersion++;
+    },
+
+    setSelectedStop(stopId: string | null) {
+      const next = stopId ? stopId.trim().toLowerCase() : null;
+      if (this.selectedStopId === next) {
+        if (next && this.pref === "3101" && this.tjStopArrivals.length === 0) {
+          void this.fetchTjStopArrivals(next);
+        }
+        return;
+      }
+      this.selectedStopId = next;
+      this.tjStopArrivals = [];
+      if (next && this.pref === "3101") {
+        void this.fetchTjStopArrivals(next);
+      }
+    },
+
+    async fetchTjStopArrivals(stopId: string) {
+      const id = stopId.trim().toLowerCase();
+      if (!id || this.pref !== "3101") return;
+      if (this.tjStopArrivals.length === 0) {
+        this.loadingTjStopArrivals = true;
+      }
+      try {
+        const resp = await fetch(
+          apiUrl(`/api/stop-arrivals?pref=3101&stop_id=${encodeURIComponent(id)}`),
+          {
+            cache: "no-store",
+          },
+        );
+        if (!resp.ok || this.pref !== "3101" || this.selectedStopId !== id) return;
+        const json = await resp.json();
+        const rows = (Array.isArray(json?.data) ? (json.data as TjStopArrival[]) : []).filter(
+          (r) => Number.isFinite(r.eta_minutes) && r.eta_minutes <= 20,
+        );
+        if (this.pref === "3101" && this.selectedStopId === id) {
+          this.tjStopArrivals = rows;
+        }
+      } catch {
+      } finally {
+        if (this.selectedStopId === id) {
+          this.loadingTjStopArrivals = false;
+        }
+      }
+    },
+
+    async loadTjRoute(routeCode: string, fallbackColor?: string, opts?: { toggle?: boolean }) {
+      const norm = normalizeTjSearchCode(routeCode);
+      if (!norm) return;
+      const toggle = opts?.toggle ?? true;
+      if (this.focusedTjRoute && sameCorridorCode(this.focusedTjRoute.code, norm)) {
+        if (toggle) {
+          this.focusedTjRoute = null;
+          this.busesVersion++;
+        }
+        return;
+      }
+      const cached = tjRouteCache.get(norm);
+      if (cached) {
+        this.focusedTjRoute = cached;
+        this.busesVersion++;
+        return;
+      }
+      this.loadingTjRoute = true;
+      try {
+        const resp = await fetch(
+          apiUrl(`/api/route-detail?pref=3101&code=${encodeURIComponent(norm)}`),
+        );
+        if (!resp.ok || this.pref !== "3101") return;
+        const json = await resp.json();
+        const parsed = parseTjRoutePayload(json?.data, norm, fallbackColor);
+        if (!parsed || this.pref !== "3101") return;
+        tjRouteCache.set(parsed.code, parsed);
+        tjRouteCache.set(norm, parsed);
+        this.focusedTjRoute = parsed;
+        this.busesVersion++;
+      } catch {
+      } finally {
+        this.loadingTjRoute = false;
+      }
+    },
+
     toggleHideCombined(pref?: string) {
       const targetPref = pref ?? this.pref;
       if (!combinedTrackingForPref(targetPref)) return;
@@ -1677,6 +2411,7 @@ export const useBusStore = defineStore("buses", {
     },
 
     disconnectLive() {
+      cancelTjNetworkPoll();
       if (pruneTimer) clearInterval(pruneTimer);
       pruneTimer = null;
       syncChannel?.close();

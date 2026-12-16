@@ -1,0 +1,15 @@
+.git
+.github
+.DS_Store
+.env
+.env.*
+private
+node_modules
+apps/web
+apps/proxy/target
+apps/proxy/admin_overrides.json
+apps/proxy/admin_overrides.json.tmp
+admin_overrides.json
+admin_overrides.json.tmp
+hook_something.js
+docs

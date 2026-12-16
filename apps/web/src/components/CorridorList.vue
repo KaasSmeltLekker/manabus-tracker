@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { storeToRefs } from "pinia";
-import { type CityId, goAll, goCorridor } from "../router";
+import { type CityId, goAll, goCorridor, goStop } from "../router";
 import {
   compareCorridorCodes,
   contrastText,
@@ -14,12 +14,16 @@ import {
   defaultCityGroups,
   extraStopRoutes,
   findCorridorByCode,
+  isMainBrtCorridor,
   isMergedCorridorCode,
   lookupCorridorValue,
   mergeGroupNames,
   normalizeColor,
   resolveCorridorAlias,
   resolveCorridorGroup,
+  sameCorridorCode,
+  tjRouteCategoryLabel,
+  tjRouteToCorridor,
   useBusStore,
   type BusStop,
   type Corridor,
@@ -40,6 +44,7 @@ const {
   loadError,
   corridors,
   visibleCorridors,
+  tjAllRoutes,
   corridorGroups: customCityGroups,
   stops,
   busCountsByCorridor,
@@ -68,6 +73,7 @@ const TRANSIT_MAPS: Record<string, { href: string; meta: string }> = {
 const transitMap = computed(() => TRANSIT_MAPS[pref.value] ?? null);
 
 const normalizedQuery = computed(() => query.value.trim().toLowerCase());
+const isSearchOnly = computed(() => pref.value === "3101");
 
 function normalizeSearchText(raw: string): string {
   return raw
@@ -85,7 +91,12 @@ function matchesSearchQuery(search: string, fields: (string | undefined)[]): boo
 }
 
 const filteredCorridors = computed(() => {
-  if (!normalizeSearchText(query.value)) return visibleCorridors.value;
+  if (!normalizeSearchText(query.value)) return isSearchOnly.value ? [] : visibleCorridors.value;
+  if (pref.value === "3101" && tjAllRoutes.value.length > 0) {
+    return tjAllRoutes.value
+      .filter((r) => matchesSearchQuery(query.value, [r.code, r.name, r.desc]))
+      .map((r) => tjRouteToCorridor(r, tjRouteCategoryLabel(r.code, r.desc)));
+  }
   return visibleCorridors.value.filter((c) => {
     const code = corridorCode(c);
     const badge = corridorBadgeLabel(code, pref.value);
@@ -221,6 +232,10 @@ function onSelectStop(stop: BusStop, preferredCode?: string, targetCity?: CityId
     goCorridor(preferredCode, targetCity);
     return;
   }
+  if (pref.value === "3101" && !preferredCode) {
+    goStop(stop.sh_id);
+    return;
+  }
   const badges = stopBadgesFor(stop);
   const target = preferredCode ?? badges[0]?.code ?? stop.kor;
   if (!target || isMergedCorridorCode(target, pref.value)) return;
@@ -230,7 +245,10 @@ function onSelectStop(stop: BusStop, preferredCode?: string, targetCity?: CityId
 </script>
 
 <template>
-  <section class="corridor-list">
+  <section
+    class="corridor-list"
+    :class="{ 'search-only-empty': isSearchOnly && !normalizedQuery && !loadError }"
+  >
     <div class="search-wrap">
       <div class="search-box">
         <svg class="search-icon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -256,7 +274,7 @@ function onSelectStop(stop: BusStop, preferredCode?: string, targetCity?: CityId
       </div>
     </div>
 
-    <div class="list-scroll">
+    <div v-if="!isSearchOnly || normalizedQuery || loadError" class="list-scroll">
       <button
         v-if="showAllRoutesButton && !normalizedQuery"
         type="button"
@@ -319,7 +337,11 @@ function onSelectStop(stop: BusStop, preferredCode?: string, targetCity?: CityId
                 class="stop-match-btn"
                 @click="onSelectStop(s)"
               >
-                <span class="stop-match-name">{{ s.sh_name }}</span>
+                <span class="stop-match-name">{{
+                  pref === "3101" && (s.isHalte || s.corridors.some(isMainBrtCorridor)) && !/\s-\s*brt$/i.test(s.sh_name.trim())
+                    ? `${s.sh_name.trim()} - BRT`
+                    : s.sh_name
+                }}</span>
               </button>
               <div class="stop-match-badges">
                 <button
@@ -363,6 +385,9 @@ function onSelectStop(stop: BusStop, preferredCode?: string, targetCity?: CityId
   height: 100%;
   min-height: 0;
   color: var(--text-primary);
+}
+.corridor-list.search-only-empty {
+  height: auto;
 }
 .search-wrap {
   padding: 12px 14px;

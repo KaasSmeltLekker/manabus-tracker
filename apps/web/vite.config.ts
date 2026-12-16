@@ -98,7 +98,9 @@ export default defineConfig(({ mode }) => {
       },
     },
     server: {
-      allowedHosts: [".ngrok-free.dev", ".ngrok-free.app", ".trycloudflare.com"],
+      ...(env.VITE_ALLOW_TUNNELS === "1"
+        ? { allowedHosts: [".ngrok-free.dev", ".ngrok-free.app", ".trycloudflare.com"] }
+        : {}),
       proxy: {
         "/api": { target, changeOrigin: true },
         "/socket.io": { target, ws: true, changeOrigin: true },

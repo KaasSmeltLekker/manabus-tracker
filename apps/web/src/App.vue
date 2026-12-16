@@ -3,7 +3,7 @@ import { computed, defineAsyncComponent, onMounted, onBeforeUnmount, ref, watch 
 import { storeToRefs } from "pinia";
 import { apiUrl } from "./config";
 import { prefetchMapStyle } from "./mapStyle";
-import { CITY_PREF, currentRoute, goCorridor } from "./router";
+import { CITY_PREF, currentRoute, goCorridor, goStop } from "./router";
 import { getOperatorByCity, getRegionById } from "./stores/transitHelpers";
 import {
   contrastText,
@@ -13,6 +13,7 @@ import {
   findCorridorByCode,
   lookupCorridorValue,
   normalizeColor,
+  sameCorridorCode,
   useBusStore,
 } from "./stores/buses";
 import BrandHeader from "./components/BrandHeader.vue";
@@ -21,8 +22,10 @@ import CorridorList from "./components/CorridorList.vue";
 
 const loadMapView = () => import("./components/MapView.vue");
 const loadRoutePanel = () => import("./components/RoutePanel.vue");
+const loadStopArrivalPanel = () => import("./components/StopArrivalPanel.vue");
 const MapView = defineAsyncComponent(loadMapView);
 const RoutePanel = defineAsyncComponent(loadRoutePanel);
+const StopArrivalPanel = defineAsyncComponent(loadStopArrivalPanel);
 const AdminView = defineAsyncComponent(() => import("./components/AdminView.vue"));
 
 const store = useBusStore();
@@ -30,6 +33,9 @@ const {
   corridors,
   stops,
   corridorColors,
+  selectedStop,
+  focusedTjRoute,
+  tjAllRoutes,
   cityPopup,
   siteConfigPref,
   pref,
@@ -60,13 +66,18 @@ const activeCityPopup = computed(() => {
 type PopupTextSegment = { text: string; href?: string };
 
 const POPUP_LINK_RE =
-  /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>"']+|www\.[^\s<>"']+)/gi;
+  /\[([^\]]+)\]\((https:\/\/[^\s)]+)\)|(https:\/\/[^\s<>"']+|www\.[^\s<>"']+)/gi;
 
 function toSafeHttpHref(raw: string): string | null {
-  const candidate = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+  const candidate = /^https:\/\//i.test(raw)
+    ? raw
+    : /^www\./i.test(raw)
+      ? `https://${raw}`
+      : null;
+  if (!candidate) return null;
   try {
     const parsed = new URL(candidate);
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+    if (parsed.protocol === "https:") {
       return parsed.href;
     }
   } catch {
@@ -184,6 +195,8 @@ const focusBus = ref<{ id: string; seq: number } | null>(null);
 const focusStop = ref<{ id: string; seq: number } | null>(null);
 const activeBusId = ref<string | null>(null);
 const sheetEl = ref<HTMLElement | null>(null);
+const sheetHeight = ref(0);
+let sheetResizeObserver: ResizeObserver | null = null;
 const sheetState = ref<SheetState>("open");
 const sheetCollapsed = computed(() => sheetState.value === "collapsed");
 const sheetDragging = ref(false);
@@ -213,17 +226,23 @@ function onResize() {
 }
 
 function getSheetFullHeight(): number {
-  return sheetEl.value?.offsetHeight || Math.round(viewportHeight.value * 0.55);
+  return sheetHeight.value || sheetEl.value?.offsetHeight || Math.round(viewportHeight.value * 0.55);
 }
 
 function getSheetPeekHeight(fullHeight = getSheetFullHeight()): number {
+  if (
+    pref.value === "3101" &&
+    (currentRoute.value.name === "city" || currentRoute.value.name === "all") &&
+    fullHeight <= 140
+  ) {
+    return fullHeight;
+  }
   if (currentRoute.value.name === "corridor" && sheetEl.value) {
     const metaRow = sheetEl.value.querySelector(".meta-row");
     if (metaRow) {
       const measured =
         metaRow.getBoundingClientRect().bottom -
-        sheetEl.value.getBoundingClientRect().top +
-        14;
+        sheetEl.value.getBoundingClientRect().top;
       if (Number.isFinite(measured) && measured > 80) {
         return Math.min(Math.round(measured), Math.max(120, fullHeight - 50));
       }
@@ -237,19 +256,43 @@ function getSheetPeekOffset(fullHeight = getSheetFullHeight()): number {
   return Math.max(0, fullHeight - getSheetPeekHeight(fullHeight));
 }
 
+const isFloatingSheet = computed(() => pref.value === "3101");
+
+const isCompactSheet = computed(
+  () =>
+    pref.value === "3101" &&
+    (currentRoute.value.name === "corridor" ||
+      currentRoute.value.name === "city" ||
+      currentRoute.value.name === "all"),
+);
+
+const isJakartaSearchBar = computed(
+  () =>
+    pref.value === "3101" &&
+    (currentRoute.value.name === "city" || currentRoute.value.name === "all"),
+);
+
 const mobileBottomInset = computed(() => {
   if (
     isDesktop.value ||
     currentRoute.value.name === "home" ||
     currentRoute.value.name === "region" ||
     currentRoute.value.name === "admin" ||
-    currentRoute.value.name === "city" ||
+    (currentRoute.value.name === "city" && pref.value !== "3101") ||
     sheetCollapsed.value
   ) {
     return 0;
   }
   if (sheetState.value === "peek") {
-    return getSheetPeekHeight();
+    return isFloatingSheet.value ? sheetHeight.value || 190 : getSheetPeekHeight();
+  }
+  if (isCompactSheet.value) {
+    return (
+      sheetHeight.value ||
+      (currentRoute.value.name === "corridor"
+        ? Math.min(260, Math.round(viewportHeight.value * 0.42))
+        : 76)
+    );
   }
   return Math.round(viewportHeight.value * 0.55);
 });
@@ -258,10 +301,17 @@ const activeCorridorColor = computed(() => {
   const r = currentRoute.value;
   if (r.name !== "corridor") return "#0284c7";
   const found = findCorridorByCode(corridors.value, r.code);
+  const tjMeta =
+    pref.value === "3101"
+      ? (focusedTjRoute.value && sameCorridorCode(focusedTjRoute.value.code, r.code)
+          ? focusedTjRoute.value
+          : tjAllRoutes.value.find((item) => sameCorridorCode(item.code, r.code)))
+      : null;
   return (
     normalizeColor(found?.color) ??
+    normalizeColor(tjMeta?.color) ??
     lookupCorridorValue(corridorColors.value, r.code) ??
-    "#0284c7"
+    (pref.value === "3101" ? "#00609C" : "#0284c7")
   );
 });
 
@@ -270,7 +320,9 @@ const sheetStyle = computed(() => {
     return { transform: `translateY(${sheetDragY.value}px)` };
   }
   if (sheetState.value === "peek") {
-    return { transform: `translateY(${getSheetPeekOffset()}px)` };
+    return isFloatingSheet.value
+      ? undefined
+      : { transform: `translateY(${getSheetPeekOffset()}px)` };
   }
   return undefined;
 });
@@ -284,7 +336,22 @@ const mobileShellStyle = computed(() => {
     return { "--sheet-visible-height": `${visible}px` };
   }
   if (sheetState.value === "peek") {
+    if (isFloatingSheet.value) {
+      return {
+        "--sheet-visible-height": sheetHeight.value > 0 ? `${sheetHeight.value + 10}px` : "190px",
+      };
+    }
     return { "--sheet-visible-height": `${getSheetPeekHeight()}px` };
+  }
+  if (isCompactSheet.value) {
+    const h = sheetHeight.value;
+    return {
+      "--sheet-visible-height": h > 0
+        ? `${h + 10}px`
+        : currentRoute.value.name === "corridor"
+          ? "260px"
+          : "76px",
+    };
   }
   return { "--sheet-visible-height": "55dvh" };
 });
@@ -292,7 +359,8 @@ const mobileShellStyle = computed(() => {
 function onSheetPointerDown(e: PointerEvent) {
   if (sheetCollapsed.value) return;
   const fullHeight = getSheetFullHeight();
-  dragBaseOffset = sheetState.value === "peek" ? getSheetPeekOffset(fullHeight) : 0;
+  dragBaseOffset =
+    sheetState.value === "peek" && !isFloatingSheet.value ? getSheetPeekOffset(fullHeight) : 0;
   dragPointerId = e.pointerId;
   dragStartY = e.clientY;
   dragStartTime = performance.now();
@@ -314,6 +382,7 @@ function onSheetPointerUp(e: PointerEvent) {
   const deltaY = e.clientY - dragStartY;
   const endOffset = Math.max(0, Math.min(fullHeight, dragBaseOffset + deltaY));
   const velocity = deltaY / Math.max(1, performance.now() - dragStartTime);
+  const wasPeek = sheetState.value === "peek";
   sheetDragging.value = false;
   sheetDragY.value = 0;
   dragPointerId = null;
@@ -323,6 +392,27 @@ function onSheetPointerUp(e: PointerEvent) {
     setTimeout(() => {
       suppressSheetClick = false;
     }, 0);
+  }
+
+  if (isFloatingSheet.value) {
+    if (wasPeek) {
+      if (deltaY < -24 || (velocity < -0.35 && deltaY < -14)) {
+        sheetState.value = "open";
+      } else if (deltaY > 40 || (velocity > 0.35 && deltaY > 20)) {
+        sheetState.value = "collapsed";
+      } else {
+        sheetState.value = "peek";
+      }
+    } else if (velocity > 0.45 && deltaY > 24) {
+      sheetState.value = deltaY <= Math.max(85, fullHeight * 0.45) ? "peek" : "collapsed";
+    } else if (deltaY < 32) {
+      sheetState.value = "open";
+    } else if (deltaY < fullHeight * 0.65) {
+      sheetState.value = "peek";
+    } else {
+      sheetState.value = "collapsed";
+    }
+    return;
   }
 
   if (velocity > 0.45 && deltaY > 24) {
@@ -389,8 +479,27 @@ function onSelectSearchStop(payload: { code: string; stopId: string }) {
   goCorridor(payload.code);
 }
 
-const mapMode = computed<"all" | "single">(() =>
-  currentRoute.value.name === "corridor" ? "single" : "all",
+function onOpenStopArrival(stopId: string) {
+  goStop(stopId);
+}
+
+const mapMode = computed<"all" | "single" | "stop">(() => {
+  if (currentRoute.value.name === "corridor") return "single";
+  if (currentRoute.value.name === "stop") return "stop";
+  return "all";
+});
+
+const activeStopId = computed(() =>
+  currentRoute.value.name === "stop" ? currentRoute.value.stopId : null,
+);
+
+const isFloatingDesktop = computed(() => isDesktop.value && pref.value === "3101");
+const isCompactFloatingPanel = computed(
+  () =>
+    pref.value === "3101" &&
+    (currentRoute.value.name === "city" ||
+      currentRoute.value.name === "all" ||
+      currentRoute.value.name === "corridor"),
 );
 
 let prefetchIdleId: number | null = null;
@@ -401,21 +510,27 @@ let mobileMapTimerId: ReturnType<typeof setTimeout> | null = null;
 
 function shouldAvoidBackgroundPrefetch(): boolean {
   if (typeof navigator === "undefined") return false;
-  const conn = (
-    navigator as Navigator & {
-      connection?: { saveData?: boolean; effectiveType?: string };
-    }
-  ).connection;
-  return Boolean(
-    conn?.saveData || conn?.effectiveType === "slow-2g" || conn?.effectiveType === "2g",
-  );
+  const nav = navigator as Navigator & {
+    connection?: { saveData?: boolean; effectiveType?: string };
+    deviceMemory?: number;
+  };
+  const conn = nav.connection;
+  if (conn?.saveData || conn?.effectiveType === "slow-2g" || conn?.effectiveType === "2g") {
+    return true;
+  }
+  if (typeof nav.hardwareConcurrency === "number" && nav.hardwareConcurrency <= 4) {
+    return true;
+  }
+  if (typeof nav.deviceMemory === "number" && nav.deviceMemory <= 4) {
+    return true;
+  }
+  return false;
 }
 
 onMounted(() => {
   mq?.addEventListener("change", onMediaChange);
   window.addEventListener("resize", onResize);
   window.addEventListener("keydown", onPopupKeyDown);
-  store.connectLive();
   if (currentRoute.value.name === "home" || currentRoute.value.name === "region") {
     void fetch(apiUrl("/api/health"), { cache: "no-store" }).catch(() => {});
   }
@@ -466,8 +581,32 @@ onBeforeUnmount(() => {
   mq?.removeEventListener("change", onMediaChange);
   window.removeEventListener("resize", onResize);
   window.removeEventListener("keydown", onPopupKeyDown);
+  sheetResizeObserver?.disconnect();
+  sheetResizeObserver = null;
   store.disconnectLive();
 });
+
+watch(
+  sheetEl,
+  (el) => {
+    sheetResizeObserver?.disconnect();
+    sheetResizeObserver = null;
+    if (!el) {
+      sheetHeight.value = 0;
+      return;
+    }
+    sheetHeight.value = Math.round(el.offsetHeight);
+    if (typeof ResizeObserver !== "undefined") {
+      sheetResizeObserver = new ResizeObserver(() => {
+        if (sheetEl.value) {
+          sheetHeight.value = Math.round(sheetEl.value.offsetHeight);
+        }
+      });
+      sheetResizeObserver.observe(el);
+    }
+  },
+  { flush: "post" },
+);
 
 watch([currentRoute, corridors, isDesktop], ([route, list, desktop]) => {
   if (
@@ -546,42 +685,54 @@ watch(
   { immediate: true },
 );
 
-watch(
-  [currentRoute, corridors, stops],
-  ([route, list]) => {
-    if (route.name === "home" || route.name === "region" || route.name === "admin") {
-      store.setSelectedCorridor(null);
-      document.title =
-        route.name === "admin"
-          ? "Admin Panel · ManaBus?"
-          : route.name === "region"
-            ? `${getRegionById(route.region).label} · ManaBus?`
-            : "ManaBus? · Pelacak transum berbasis web";
-      return;
-    }
+watch([currentRoute, corridors, stops], ([route, list]) => {
+  if (route.name === "home" || route.name === "region" || route.name === "admin") {
+    store.disconnectLive();
+    store.setSelectedStop(null);
+    store.setSelectedCorridor(null);
+    document.title =
+      route.name === "admin"
+        ? "Admin Panel · ManaBus?"
+        : route.name === "region"
+          ? `${getRegionById(route.region).label} · ManaBus?`
+          : "ManaBus? · Pelacak transum berbasis web";
+    return;
+  }
 
-    store.loadCity(CITY_PREF[route.city]);
+  store.connectLive();
+  store.loadCity(CITY_PREF[route.city]);
 
-    if (route.name === "corridor") {
-      store.setSelectedCorridor(route.code);
-      const found = findCorridorByCode(list, route.code);
-      const label = corridorBadgeLabel(
-        found ? corridorCode(found) : route.code,
-        CITY_PREF[route.city],
-      );
-      document.title = found
-        ? `${label} ${corridorDisplayName(found)} · ManaBus?`
-        : `${label} · ManaBus?`;
-    } else if (route.name === "city") {
-      store.setSelectedCorridor(null);
-      document.title = `${store.operator.label} · ManaBus?`;
-    } else if (route.name === "all") {
-      store.setSelectedCorridor(null);
-      document.title = `Semua Rute ${store.operator.label} · ManaBus?`;
-    }
-  },
-  { immediate: true },
-);
+  if (route.name === "stop") {
+    store.setSelectedCorridor(null);
+    store.setSelectedStop(route.stopId);
+    const stop = selectedStop.value;
+    document.title = stop ? `${stop.sh_name} · ManaBus?` : "Kedatangan Halte · ManaBus?";
+  } else if (route.name === "corridor") {
+    store.setSelectedStop(null);
+    store.setSelectedCorridor(route.code);
+    const found = findCorridorByCode(list, route.code);
+    const tjMeta =
+      route.city === "jakarta"
+        ? (focusedTjRoute.value && sameCorridorCode(focusedTjRoute.value.code, route.code)
+            ? focusedTjRoute.value
+            : tjAllRoutes.value.find((item) => sameCorridorCode(item.code, route.code)))
+        : null;
+    const label = corridorBadgeLabel(
+      found ? corridorCode(found) : route.code,
+      CITY_PREF[route.city],
+    );
+    const displayName = found ? corridorDisplayName(found) : tjMeta?.name;
+    document.title = displayName ? `${label} ${displayName} · ManaBus?` : `${label} · ManaBus?`;
+  } else if (route.name === "city") {
+    store.setSelectedStop(null);
+    store.setSelectedCorridor(null);
+    document.title = `${store.operator.label} · ManaBus?`;
+  } else if (route.name === "all") {
+    store.setSelectedStop(null);
+    store.setSelectedCorridor(null);
+    document.title = `Semua Rute ${store.operator.label} · ManaBus?`;
+  }
+}, { immediate: true });
 </script>
 
 <template>
@@ -592,6 +743,41 @@ watch(
   <div v-else-if="currentRoute.name === 'admin'" class="shell admin-shell">
     <BrandHeader />
     <AdminView />
+  </div>
+
+  <div v-else-if="isFloatingDesktop" class="shell floating-desktop">
+    <div class="map-pane">
+      <MapView
+        :mode="mapMode"
+        :focus-bus="focusBus"
+        :focus-stop="focusStop"
+        :active-stop-id="activeStopId"
+        @open-stop-arrival="onOpenStopArrival"
+      />
+    </div>
+    <aside class="floating-panel" :class="{ compact: isCompactFloatingPanel }">
+      <BrandHeader />
+      <div v-if="hasConnectedOnce && !connected" class="conn-banner" role="status">
+        Koneksi terputus — menghubungkan ulang…
+      </div>
+      <div class="floating-body">
+        <StopArrivalPanel
+          v-if="currentRoute.name === 'stop'"
+          :stop-id="currentRoute.stopId"
+          :active-bus-id="activeBusId"
+          @focus-bus="onFocusBus"
+          @recenter-stop="onFocusStop"
+        />
+        <RoutePanel
+          v-else-if="currentRoute.name === 'corridor'"
+          :code="currentRoute.code"
+          :active-bus-id="activeBusId"
+          @focus-bus="onFocusBus"
+          @focus-stop="onFocusStop"
+        />
+        <CorridorList v-else @select-stop="onSelectSearchStop" />
+      </div>
+    </aside>
   </div>
 
   <div v-else-if="isDesktop" class="shell desktop">
@@ -631,7 +817,7 @@ watch(
       Koneksi terputus — menghubungkan ulang…
     </div>
 
-    <div v-if="currentRoute.name === 'city'" class="mobile-list-pane">
+    <div v-if="currentRoute.name === 'city' && pref !== '3101'" class="mobile-list-pane">
       <CorridorList show-all-routes-button @select-stop="onSelectSearchStop" />
     </div>
 
@@ -641,17 +827,27 @@ watch(
           :mode="mapMode"
           :focus-bus="focusBus"
           :focus-stop="focusStop"
+          :active-stop-id="activeStopId"
           :bottom-inset="mobileBottomInset"
+          @open-stop-arrival="onOpenStopArrival"
         />
       </div>
       <section
         ref="sheetEl"
         class="mobile-sheet"
-        :class="{ peek: sheetState === 'peek', collapsed: sheetCollapsed, dragging: sheetDragging }"
+        :class="{
+          peek: sheetState === 'peek',
+          collapsed: sheetCollapsed,
+          dragging: sheetDragging,
+          'compact-sheet': isCompactSheet,
+          'floating-sheet': pref === '3101',
+          'search-only-sheet': isJakartaSearchBar,
+        }"
         :style="sheetStyle"
         :aria-hidden="sheetCollapsed"
       >
         <button
+          v-if="!isJakartaSearchBar"
           type="button"
           class="sheet-bar"
           :aria-expanded="!sheetCollapsed"
@@ -665,8 +861,15 @@ watch(
           <span class="sheet-handle" aria-hidden="true"></span>
         </button>
         <div class="sheet-body">
+          <StopArrivalPanel
+            v-if="currentRoute.name === 'stop'"
+            :stop-id="currentRoute.stopId"
+            :active-bus-id="activeBusId"
+            @focus-bus="onFocusBus"
+            @recenter-stop="onFocusStop"
+          />
           <RoutePanel
-            v-if="currentRoute.name === 'corridor'"
+            v-else-if="currentRoute.name === 'corridor'"
             :code="currentRoute.code"
             :active-bus-id="activeBusId"
             @focus-bus="onFocusBus"
@@ -679,7 +882,15 @@ watch(
         v-if="sheetCollapsed"
         type="button"
         class="sheet-restore-btn"
-        :aria-label="currentRoute.name === 'corridor' ? 'Tampilkan info rute' : 'Tampilkan daftar rute'"
+        :aria-label="
+          currentRoute.name === 'corridor'
+            ? 'Tampilkan info rute'
+            : currentRoute.name === 'stop'
+              ? 'Tampilkan kedatangan halte'
+              : pref === '3101'
+                ? 'Tampilkan pencarian'
+                : 'Tampilkan daftar rute'
+        "
         @pointerdown="onRestorePointerDown"
         @pointerup="onRestorePointerUp"
         @click="onRestoreClick"
@@ -694,9 +905,10 @@ watch(
           >
             {{ corridorBadgeLabel(currentRoute.code, pref) }}
           </span>
-          <span>Tampilkan rute</span>
+          <span>Tampilkan kembali</span>
         </template>
-        <span v-else>Daftar rute</span>
+        <span v-else-if="currentRoute.name === 'stop'">Kedatangan halte</span>
+        <span v-else>{{ pref === "3101" ? "Cari rute / halte" : "Daftar rute" }}</span>
         <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M5 12.5l5-5 5 5" />
         </svg>
@@ -780,6 +992,34 @@ watch(
   font-display: swap;
 }
 @font-face {
+  font-family: "Noto Sans";
+  src: url("/fonts/NotoSans-Variable.woff2") format("woff2");
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Noto Sans";
+  src: url("/fonts/NotoSans-Italic-Variable.woff2") format("woff2");
+  font-weight: 400 700;
+  font-style: italic;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  src: url("/fonts/PlusJakartaSans-Variable.woff2") format("woff2");
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  src: url("/fonts/PlusJakartaSans-Italic-Variable.woff2") format("woff2");
+  font-weight: 400 700;
+  font-style: italic;
+  font-display: swap;
+}
+@font-face {
   font-family: "Fira Sans";
   src: url("/fonts/FiraSans-Regular.ttf") format("truetype");
   font-weight: 400;
@@ -837,7 +1077,7 @@ watch(
 }
 :root {
   color-scheme: dark;
-  --font-ui: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-ui: "Noto Sans", system-ui, -apple-system, sans-serif;
   --bg-app: #0f141a;
   --bg-surface: #18202a;
   --bg-surface-hover: #1f2936;
@@ -967,6 +1207,12 @@ watch(
   --menu-hover: rgba(15, 23, 42, 0.06);
   --switch-track: rgba(15, 23, 42, 0.18);
 }
+:root[data-city="surabaya"] {
+  --font-ui: "DM Sans", "Noto Sans", system-ui, -apple-system, sans-serif;
+}
+:root[data-city="jakarta"] {
+  --font-ui: "Plus Jakarta Sans", "Noto Sans", system-ui, -apple-system, sans-serif;
+}
 :root[data-city="yogyakarta"] {
   --font-ui: "Fira Sans", system-ui, -apple-system, sans-serif;
 }
@@ -1008,6 +1254,41 @@ button {
 .shell.desktop {
   display: flex;
   flex-direction: row;
+}
+.shell.floating-desktop {
+  position: relative;
+}
+.shell.floating-desktop .map-pane {
+  width: 100%;
+  height: 100%;
+}
+.floating-panel {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 900;
+  width: 344px;
+  max-height: min(580px, calc(100dvh - 24px));
+  background: var(--bg-app);
+  border: 1px solid var(--border-strong);
+  border-radius: 18px;
+  box-shadow: var(--shadow-popover);
+  display: flex;
+  flex-direction: column;
+}
+.floating-panel .brand-bar {
+  border-radius: 17px 17px 0 0;
+}
+.floating-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  border-radius: 0 0 17px 17px;
+  display: flex;
+  flex-direction: column;
+}
+.floating-panel.compact .floating-body {
+  flex: 0 1 auto;
 }
 .shell.mobile {
   display: flex;
@@ -1077,9 +1358,46 @@ button {
 .mobile-sheet.dragging {
   transition: none;
 }
+.mobile-sheet.compact-sheet {
+  height: auto;
+  max-height: 56dvh;
+}
+.mobile-sheet.floating-sheet {
+  left: 10px;
+  right: 10px;
+  bottom: calc(10px + env(safe-area-inset-bottom));
+  padding-bottom: 0;
+  border-radius: 22px;
+  border: 1px solid var(--border-strong);
+  overflow: hidden;
+}
+.mobile-sheet.peek:not(.dragging) .meta-row,
+.mobile-sheet.peek:not(.dragging) .stop-panel .panel-top {
+  border-bottom-color: transparent;
+}
+.mobile-sheet.peek:not(.dragging) .bus-bar,
+.mobile-sheet.peek:not(.dragging) .stop-list {
+  visibility: hidden;
+}
+.mobile-sheet.floating-sheet.peek {
+  height: auto;
+}
+.mobile-sheet.floating-sheet.peek .bus-bar,
+.mobile-sheet.floating-sheet.peek .arrival-scroll {
+  display: none;
+}
+.mobile-sheet.floating-sheet.peek .route-panel.compact-no-stops {
+  padding-bottom: 4px;
+}
+.mobile-sheet.search-only-sheet {
+  border-radius: 18px;
+}
 .mobile-sheet.collapsed {
   transform: translateY(100%);
   pointer-events: none;
+}
+.mobile-sheet.floating-sheet.collapsed {
+  transform: translateY(calc(100% + 24px + env(safe-area-inset-bottom)));
 }
 .sheet-bar {
   position: relative;
@@ -1262,7 +1580,7 @@ button {
 }
 .stop-popup-name {
   padding-right: 18px;
-  font-size: 0.9rem;
+  font-size: 1.02rem;
   font-weight: 700;
   line-height: 1.3;
   color: var(--text-strong);
@@ -1285,6 +1603,57 @@ button {
 }
 .stop-popup-badge-btn:active {
   transform: scale(0.95);
+}
+.stop-popup-btn {
+  margin-top: 9px;
+  width: 100%;
+  appearance: none;
+  border: none;
+  border-radius: 10px;
+  background: var(--city-accent);
+  color: var(--city-accent-fg);
+  font-family: inherit;
+  font-size: 0.82rem;
+  font-weight: 700;
+  padding: 8px 12px;
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+.stop-popup-btn:hover {
+  background: var(--city-accent-hover);
+}
+.active-stop-icon {
+  background: transparent;
+  border: none;
+  pointer-events: none;
+}
+.active-stop-ring {
+  width: 28px;
+  height: 28px;
+  box-sizing: border-box;
+  border-radius: 50%;
+  border: 2.5px solid var(--active-ring-border);
+  background: var(--active-ring-bg);
+  animation: active-stop-pulse 1.8s ease-out infinite;
+}
+@keyframes active-stop-pulse {
+  0% {
+    transform: scale(0.75);
+    opacity: 0.95;
+  }
+  70% {
+    transform: scale(1.2);
+    opacity: 0.25;
+  }
+  100% {
+    transform: scale(1.25);
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .active-stop-ring {
+    animation: none;
+  }
 }
 
 @media (max-width: 768px) {

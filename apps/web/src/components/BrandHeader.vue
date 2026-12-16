@@ -14,6 +14,13 @@ const {
   menuLinks,
   combinedTrackingConfig,
   hideCombinedForCurrentCity,
+  showMainBrt,
+  showNbrtLintas,
+  showMikrotrans,
+  showTransJabodetabek,
+  showTransBandara,
+  showRoyaltrans,
+  showRouteLines,
   selectedCorridor,
   corridors,
   hiddenCombinedCorridorKeys,
@@ -22,19 +29,24 @@ const menuOpen = ref(false);
 const menuRoot = ref<HTMLElement | null>(null);
 const secretTaps: number[] = [];
 
+function isSafeMenuUrl(url: string): boolean {
+  if (!url || /\s/.test(url)) return false;
+  return /^https:\/\/\S+$/i.test(url) || /^\/(?![/\\])/.test(url);
+}
+
 const visibleMenuLinks = computed(() =>
   menuLinks.value
     .filter((item) => {
       const label = item.label.trim();
       const url = item.url.trim();
-      return Boolean(item.enabled && label && /^(https?:\/\/|\/)/i.test(url));
+      return Boolean(item.enabled && label && isSafeMenuUrl(url));
     })
     .map((item) => {
       const url = item.url.trim();
       return {
         label: item.label.trim(),
         url,
-        external: /^https?:\/\//i.test(url),
+        external: /^https:\/\//i.test(url),
       };
     }),
 );
@@ -63,6 +75,41 @@ function navigateAndClose(action: () => void) {
 
 function onToggleTheme() {
   toggleTheme();
+  menuOpen.value = false;
+}
+
+function onToggleShowMainBrt() {
+  store.toggleShowMainBrt();
+  menuOpen.value = false;
+}
+
+function onToggleShowNbrtLintas() {
+  store.toggleShowNbrtLintas();
+  menuOpen.value = false;
+}
+
+function onToggleShowMikrotrans() {
+  store.toggleShowMikrotrans();
+  menuOpen.value = false;
+}
+
+function onToggleShowTransJabodetabek() {
+  store.toggleShowTransJabodetabek();
+  menuOpen.value = false;
+}
+
+function onToggleShowTransBandara() {
+  store.toggleShowTransBandara();
+  menuOpen.value = false;
+}
+
+function onToggleShowRoyaltrans() {
+  store.toggleShowRoyaltrans();
+  menuOpen.value = false;
+}
+
+function onToggleShowRouteLines() {
+  store.toggleShowRouteLines();
   menuOpen.value = false;
 }
 
@@ -195,6 +242,121 @@ onBeforeUnmount(() => {
             <span class="theme-thumb"></span>
           </span>
         </button>
+        <template v-if="operator.pref === '3101'">
+          <button
+            type="button"
+            class="menu-item menu-item-row"
+            role="menuitemcheckbox"
+            :aria-checked="showMainBrt"
+            @click="onToggleShowMainBrt()"
+          >
+            <span>BRT</span>
+            <span
+              class="theme-switch"
+              :class="{ on: showMainBrt }"
+              aria-hidden="true"
+            >
+              <span class="theme-thumb"></span>
+            </span>
+          </button>
+          <button
+            type="button"
+            class="menu-item menu-item-row"
+            role="menuitemcheckbox"
+            :aria-checked="showNbrtLintas"
+            @click="onToggleShowNbrtLintas()"
+          >
+            <span>NBRT &amp; Lintas</span>
+            <span
+              class="theme-switch"
+              :class="{ on: showNbrtLintas }"
+              aria-hidden="true"
+            >
+              <span class="theme-thumb"></span>
+            </span>
+          </button>
+          <button
+            type="button"
+            class="menu-item menu-item-row"
+            role="menuitemcheckbox"
+            :aria-checked="showTransJabodetabek"
+            @click="onToggleShowTransJabodetabek()"
+          >
+            <span>TransJabodetabek</span>
+            <span
+              class="theme-switch"
+              :class="{ on: showTransJabodetabek }"
+              aria-hidden="true"
+            >
+              <span class="theme-thumb"></span>
+            </span>
+          </button>
+          <button
+            type="button"
+            class="menu-item menu-item-row"
+            role="menuitemcheckbox"
+            :aria-checked="showTransBandara"
+            @click="onToggleShowTransBandara()"
+          >
+            <span>TransBandara</span>
+            <span
+              class="theme-switch"
+              :class="{ on: showTransBandara }"
+              aria-hidden="true"
+            >
+              <span class="theme-thumb"></span>
+            </span>
+          </button>
+          <button
+            type="button"
+            class="menu-item menu-item-row"
+            role="menuitemcheckbox"
+            :aria-checked="showRoyaltrans"
+            @click="onToggleShowRoyaltrans()"
+          >
+            <span>Royaltrans</span>
+            <span
+              class="theme-switch"
+              :class="{ on: showRoyaltrans }"
+              aria-hidden="true"
+            >
+              <span class="theme-thumb"></span>
+            </span>
+          </button>
+          <button
+            type="button"
+            class="menu-item menu-item-row"
+            role="menuitemcheckbox"
+            :aria-checked="showMikrotrans"
+            @click="onToggleShowMikrotrans()"
+          >
+            <span>MikroTrans</span>
+            <span
+              class="theme-switch"
+              :class="{ on: showMikrotrans }"
+              aria-hidden="true"
+            >
+              <span class="theme-thumb"></span>
+            </span>
+          </button>
+          <button
+            type="button"
+            class="menu-item menu-item-row"
+            role="menuitemcheckbox"
+            :aria-checked="showRouteLines"
+            @click="onToggleShowRouteLines()"
+          >
+            <span>Garis rute</span>
+            <span
+              class="theme-switch"
+              :class="{ on: showRouteLines }"
+              aria-hidden="true"
+            >
+              <span class="theme-thumb"></span>
+            </span>
+          </button>
+        </template>
+        <div v-if="operator.pref === '3101'" class="menu-divider" role="separator"></div>
         <button
           type="button"
           class="menu-item menu-item-row"
@@ -278,7 +440,7 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  font-family: "Montserrat", "DM Sans", system-ui, sans-serif;
+  font-family: "Montserrat", "Noto Sans", system-ui, sans-serif;
 }
 .brand-title {
   font-size: 1.08rem;
@@ -325,6 +487,8 @@ onBeforeUnmount(() => {
   right: 0;
   z-index: 1500;
   min-width: 196px;
+  max-height: calc(100dvh - 80px);
+  overflow-y: auto;
   background: var(--bg-popup);
   border: 1px solid var(--border-popover);
   border-radius: 10px;

@@ -29,6 +29,7 @@ enum CitySource {
     Brt,
     TemanBus { bts_id: &'static str },
     Bogor,
+    Transjakarta,
 }
 
 impl CitySource {
@@ -36,6 +37,7 @@ impl CitySource {
         match self {
             CitySource::Brt => "brt",
             CitySource::TemanBus { .. } | CitySource::Bogor => "temanbus",
+            CitySource::Transjakarta => "jakarta",
         }
     }
 }
@@ -293,6 +295,16 @@ const CITIES: &[CityMeta] = &[
         aliases: &["bogor", "biskita", "pakuan", "bgr", "boo", "boo/f", "68"],
         source: CitySource::Bogor,
     },
+    CityMeta {
+        slug: "jakarta",
+        pref: "3101",
+        name: "DKI Jakarta",
+        operator: "Transjakarta",
+        short_code: "B",
+        center: [-6.2088, 106.8456],
+        aliases: &["jakarta", "dki", "dki-jakarta", "jkt", "tj", "b", "3101"],
+        source: CitySource::Transjakarta,
+    },
 ];
 
 fn resolve_city(raw: &str) -> Option<CityMeta> {
@@ -331,12 +343,19 @@ impl PublicRateLimiter {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|_, v| now.saturating_duration_since(v.started_at) < PUBLIC_RATE_WINDOW);
         if !guard.contains_key(key) && guard.len() >= PUBLIC_LIMITER_MAX_KEYS {
-            if let Some(oldest) = guard
+            if let Some(evict) = guard
                 .iter()
+                .filter(|(_, v)| v.count < PUBLIC_RATE_LIMIT)
                 .min_by_key(|(_, v)| v.started_at)
                 .map(|(k, _)| k.clone())
+                .or_else(|| {
+                    guard
+                        .iter()
+                        .min_by_key(|(_, v)| v.started_at)
+                        .map(|(k, _)| k.clone())
+                })
             {
-                guard.remove(&oldest);
+                guard.remove(&evict);
             }
         }
         let entry = guard.entry(key.to_string()).or_insert(WindowEntry {
@@ -396,6 +415,7 @@ fn public_json(
                 HeaderValue::from_static("application/json"),
             ),
             (header::CACHE_CONTROL, HeaderValue::from_static(cache_control)),
+            (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
         ],
         bytes,
     )
@@ -632,7 +652,7 @@ async fn api_status(
         Err(resp) => return *resp,
     };
     let now = crate::socket_bridge::now_unix();
-    let counts = state.live.counts(now);
+    let counts = state.live.counts_public(now);
     let mut buses = serde_json::Map::new();
     for c in CITIES {
         buses.insert(
@@ -646,6 +666,7 @@ async fn api_status(
             "ok": true,
             "upstream_connected": state.upstream_health.is_connected(),
             "temanbus_connected": state.temanbus_health.as_ref().map(|h| h.is_connected()),
+            "jakarta_connected": state.jakarta_health.as_ref().map(|h| h.is_connected()),
             "last_event_age_s": state.upstream_health.last_event_age_s(now),
             "uptime_s": state.upstream_health.uptime_s(),
             "buses": buses,
@@ -665,7 +686,7 @@ async fn api_cities(
         Err(resp) => return *resp,
     };
     let now = crate::socket_bridge::now_unix();
-    let counts = state.live.counts(now);
+    let counts = state.live.counts_public(now);
     let data: Vec<Value> = CITIES
         .iter()
         .map(|c| {
@@ -812,7 +833,7 @@ async fn api_corridors(
         return city_not_found(rate);
     };
     let now = crate::socket_bridge::now_unix();
-    let buses = state.live.snapshot(city.pref, now);
+    let buses = state.live.snapshot_public(city.pref, now);
     let mut bus_counts: HashMap<String, usize> = HashMap::new();
     for b in &buses {
         if let Some(code) = b
@@ -855,6 +876,39 @@ async fn api_corridors(
                 .cloned()
                 .unwrap_or_default();
             group_temanbus_corridors(&rows, &bus_counts, query.as_deref())
+        }
+        CitySource::Transjakarta => {
+            let Some(client) = state.jakarta.as_ref() else {
+                return temanbus_unavailable(rate);
+            };
+            let (routes, _, _) = client.network_data().await;
+            let mut list = Vec::new();
+            for r in routes {
+                let code = r["code"].as_str().unwrap_or("").trim().to_string();
+                if code.is_empty() {
+                    continue;
+                }
+                let name = r["name"].as_str().unwrap_or("").trim().to_string();
+                let category = r["category"].as_str().unwrap_or("non_brt").to_string();
+                if let Some(needle) = &query {
+                    if !code.to_ascii_lowercase().contains(needle)
+                        && !name.to_ascii_lowercase().contains(needle)
+                        && !category.to_ascii_lowercase().contains(needle)
+                    {
+                        continue;
+                    }
+                }
+                let active_buses = bus_counts.get(&norm_code(&code)).copied().unwrap_or(0);
+                list.push(json!({
+                    "id": code,
+                    "code": code,
+                    "name": if name.is_empty() { Value::String(code.clone()) } else { Value::String(name) },
+                    "category": category,
+                    "color": opt_str(r.get("color")),
+                    "active_buses": active_buses,
+                }));
+            }
+            list
         }
         CitySource::Brt => {
             let pref = city.pref.to_string();
@@ -947,6 +1001,17 @@ async fn api_stops(
     let Some(city) = resolve_city(&city_raw) else {
         return city_not_found(rate);
     };
+    let filter_corridor = q
+        .corridor
+        .as_deref()
+        .map(norm_code)
+        .filter(|s| !s.is_empty());
+    let query = q
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
     let payload = match city.source {
         CitySource::TemanBus { bts_id } => {
             match fetch_temanbus_stops(state.clone(), bts_id, city.pref, rate).await {
@@ -959,6 +1024,48 @@ async fn api_stops(
                 Ok(v) => v,
                 Err(resp) => return *resp,
             }
+        }
+        CitySource::Transjakarta => {
+            let Some(client) = state.jakarta.as_ref() else {
+                return temanbus_unavailable(rate);
+            };
+            let (_, stops, _) = client.network_data().await;
+            let mut data = Vec::new();
+            for st in stops {
+                if let Some(target) = &filter_corridor {
+                    let serves = st["corridors"]
+                        .as_array()
+                        .is_some_and(|arr| {
+                            arr.iter()
+                                .any(|c| norm_code(c.as_str().unwrap_or("")) == *target)
+                        })
+                        || st["primary_corridor"]
+                            .as_str()
+                            .is_some_and(|c| norm_code(c) == *target);
+                    if !serves {
+                        continue;
+                    }
+                }
+                if let Some(needle) = &query {
+                    let name = st["name"].as_str().unwrap_or("").to_ascii_lowercase();
+                    let id = st["id"].as_str().unwrap_or("").to_ascii_lowercase();
+                    if !name.contains(needle) && !id.contains(needle) {
+                        continue;
+                    }
+                }
+                data.push(st);
+            }
+            return public_json(
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "city": city.slug,
+                    "count": data.len(),
+                    "data": data,
+                }),
+                "public, max-age=60",
+                rate,
+            );
         }
         CitySource::Brt => {
             let pref = city.pref.to_string();
@@ -981,17 +1088,6 @@ async fn api_stops(
             }
         }
     };
-    let filter_corridor = q
-        .corridor
-        .as_deref()
-        .map(norm_code)
-        .filter(|s| !s.is_empty());
-    let query = q
-        .q
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase());
     let rows = payload
         .get("data")
         .and_then(Value::as_array)
@@ -1061,6 +1157,9 @@ async fn api_buses(
     if matches!(city.source, CitySource::Bogor) && state.bogor.is_none() {
         return temanbus_unavailable(rate);
     }
+    if matches!(city.source, CitySource::Transjakarta) && state.jakarta.is_none() {
+        return temanbus_unavailable(rate);
+    }
     let include_stale = q.include_stale.unwrap_or(true);
     let filter_corridor = q
         .corridor
@@ -1068,7 +1167,7 @@ async fn api_buses(
         .map(norm_code)
         .filter(|s| !s.is_empty());
     let now = crate::socket_bridge::now_unix();
-    let list = state.live.snapshot(city.pref, now);
+    let list = state.live.snapshot_public(city.pref, now);
     let mut data: Vec<Value> = list
         .iter()
         .filter(|b| include_stale || !b.stale)
@@ -1150,6 +1249,66 @@ async fn api_corridor_stops(
     };
     let target_norm = norm_code(code_trim);
 
+    if matches!(city.source, CitySource::Transjakarta) {
+        let Some(client) = state.jakarta.as_ref() else {
+            return temanbus_unavailable(rate);
+        };
+        if !crate::jakarta::is_valid_tj_route_id(code_trim) {
+            return public_json(
+                StatusCode::BAD_REQUEST,
+                json!({ "ok": false, "error": "invalid corridor code" }),
+                "no-store",
+                rate,
+            );
+        }
+        let detail = match client.fetch_route_detail(code_trim).await {
+            Ok(v) => v,
+            Err(e) if e.to_string().contains("route not found") => {
+                return public_json(
+                    StatusCode::NOT_FOUND,
+                    json!({ "ok": false, "error": "corridor not found" }),
+                    "no-store",
+                    rate,
+                );
+            }
+            Err(_) => {
+                return public_json(
+                    StatusCode::BAD_GATEWAY,
+                    json!({ "ok": false, "error": "upstream unavailable" }),
+                    "no-store",
+                    rate,
+                );
+            }
+        };
+        let data_obj = detail.get("data").cloned().unwrap_or(Value::Null);
+        let canonical = data_obj["code"].as_str().unwrap_or(code_trim).to_string();
+        let stops: Vec<Value> = data_obj["stops"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+            .map(|(idx, mut s)| {
+                if let Some(obj) = s.as_object_mut() {
+                    obj.insert("sequence".into(), json!(idx + 1));
+                }
+                s
+            })
+            .collect();
+        return public_json(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "city": city.slug,
+                "corridor": canonical,
+                "direction": dir,
+                "count": stops.len(),
+                "data": stops,
+            }),
+            "public, max-age=60",
+            rate,
+        );
+    }
     if matches!(city.source, CitySource::TemanBus { .. } | CitySource::Bogor) {
         let routes_payload = match city.source {
             CitySource::TemanBus { bts_id } => {
@@ -1162,7 +1321,7 @@ async fn api_corridor_stops(
                 Ok(v) => v,
                 Err(resp) => return *resp,
             },
-            CitySource::Brt => unreachable!(),
+            CitySource::Brt | CitySource::Transjakarta => unreachable!(),
         };
         let route_rows = routes_payload
             .get("data")
@@ -1217,7 +1376,7 @@ async fn api_corridor_stops(
                 Ok(v) => v,
                 Err(resp) => return *resp,
             },
-            CitySource::Brt => unreachable!(),
+            CitySource::Brt | CitySource::Transjakarta => unreachable!(),
         };
         let stop_rows = stops_payload
             .get("data")
@@ -1556,7 +1715,12 @@ mod tests {
             resolve_city("bandung").unwrap().source,
             CitySource::TemanBus { bts_id: "26" }
         ));
-        assert!(resolve_city("jakarta").is_none());
+        assert_eq!(resolve_city("jakarta").unwrap().pref, "3101");
+        assert!(matches!(
+            resolve_city("dki-jakarta").unwrap().source,
+            CitySource::Transjakarta
+        ));
+        assert!(resolve_city("jayapura").is_none());
     }
 
     #[test]
@@ -1644,6 +1808,9 @@ mod tests {
             next_halte: None,
             prev_halte: None,
             passengers: Some(12),
+            color: None,
+            route_name: None,
+            vehicle_type: None,
             fix_age_s: 20,
             stale: false,
             stopped_s: PARKED_AFTER_S,

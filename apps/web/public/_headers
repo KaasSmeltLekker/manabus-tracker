@@ -1,0 +1,12 @@
+/*
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: SAMEORIGIN
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: geolocation=(self), camera=(), microphone=()
+  Content-Security-Policy: default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: https:; connect-src 'self' https://manabus-proxy-latest.onrender.com wss://manabus-proxy-latest.onrender.com https://tiles.openfreemap.org https://*.openfreemap.org http://localhost:8080 ws://localhost:8080; frame-ancestors 'self'; base-uri 'self'; object-src 'none'
+
+/assets/*
+  Cache-Control: public, max-age=2592000, immutable
+
+/fonts/*
+  Cache-Control: public, max-age=2592000, immutable
