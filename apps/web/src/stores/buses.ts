@@ -76,298 +76,13 @@ export {
 } from "./transitHelpers";
 export { stopServingCorridors } from "./arrivals";
 
-const HALTE_PASAR_ATOM_2_FD10: BusStop = {
-  sh_id: "0040338",
-  sh_name: "Halte Pasar Atom 2",
-  lat: -7.24275,
-  lng: 112.74485,
-  kor: "FD10",
-  corridors: ["FD10", "FD4"],
-  corridorColors: ["#c5cf3a", "#3500f5"],
-  color: "#c5cf3a",
-  toward: "Terminal Keputih",
-};
-
-const SIMO_KATRUNGAN_A: BusStop = {
-  sh_id: "0042420-a",
-  sh_name: "Halte Simo Katrungan Kidul A",
-  lat: -7.26896,
-  lng: 112.71546,
-  kor: "R5",
-  corridors: ["R5"],
-  corridorColors: ["#f347ff"],
-  color: "#f347ff",
-  toward: "Halte Embong Malang",
-};
-
-const TERMINAL_JOYOBOYO_FD6: BusStop = {
-  sh_id: "0040100",
-  sh_name: "Terminal Joyoboyo",
-  lat: -7.298991,
-  lng: 112.736469,
-  kor: "FD6",
-  corridors: ["FD3", "FD4", "FD6", "FD9", "R1"],
-  corridorColors: ["#7cb9c9", "#3500f5", "#da622e", "#ca2fc5", "#f72626"],
-  color: "#da622e",
-  toward: "Terminal Joyoboyo",
-};
-
-const TERMINAL_MAJALAYA_K6: BusStop = {
-  sh_id: "0040630",
-  sh_name: "Terminal Majalaya",
-  lat: -7.047867,
-  lng: 107.7602,
-  kor: "K6",
-  corridors: ["K6"],
-  corridorColors: ["#f04b23"],
-  color: "#f04b23",
-  toward: "Terminal Majalaya",
-};
-
-const APARTEMEN_PUNCAK_KERTAJAYA_A_FD11: BusStop = {
-  sh_id: "0043398-a",
-  sh_name: "Halte Apartemen Puncak Kertajaya A",
-  lat: -7.28909,
-  lng: 112.78742,
-  kor: "11",
-  corridors: ["11"],
-  corridorColors: ["#2b2727"],
-  color: "#2b2727",
-  toward: "Terminal Bulak",
-};
-
-const T_O_W_FD8: BusStop = {
-  sh_id: "0043756",
-  sh_name: "T.O.W",
-  lat: -7.218396,
-  lng: 112.653005,
-  kor: "8",
-  corridors: ["8"],
-  corridorColors: ["#0e278b"],
-  color: "#0e278b",
-  toward: "Halte Unesa",
-};
-
-const TAMBAK_SARIOSO_B_FD8: BusStop = {
-  sh_id: "0043770-b",
-  sh_name: "Tambak Sarioso B",
-  lat: -7.22601,
-  lng: 112.66628,
-  kor: "8",
-  corridors: ["8"],
-  corridorColors: ["#0e278b"],
-  color: "#0e278b",
-  toward: "Halte Unesa",
-};
-
-const HALTE_JONO_SOEWOJO_2_FD8: BusStop = {
-  sh_id: "0037935",
-  sh_name: "Halte Jono Soewojo 2",
-  lat: -7.28452,
-  lng: 112.681359,
-  kor: "8",
-  corridors: ["8", "R2"],
-  corridorColors: ["#0e278b", "#009683"],
-  color: "#0e278b",
-  toward: "T.O.W",
-};
-
-const HALTE_BANDA_A_FD7: BusStop = {
-  sh_id: "0043744-a",
-  sh_name: "Halte Banda A",
-  lat: -7.26793,
-  lng: 112.7515,
-  kor: "7",
-  corridors: ["7"],
-  corridorColors: ["#4e89b7"],
-  color: "#4e89b7",
-  toward: "Terminal Bratang",
-};
-
-const PUNCAK_PERMAI_UTARA_B_FD5: BusStop = {
-  sh_id: "0040427-b",
-  sh_name: "Halte Puncak Permai Utara B",
-  lat: -7.27522,
-  lng: 112.68558,
-  kor: "5",
-  corridors: ["5"],
-  corridorColors: ["#607b38"],
-  color: "#607b38",
-  toward: "Halte RS Bhakti Dharma Husada",
-};
-
-const GEMBONG_TEBASAN_A_FD4: BusStop = {
-  sh_id: "0043671-a",
-  sh_name: "Halte Gembong Tebasan A",
-  lat: -7.24536,
-  lng: 112.75043,
-  kor: "4",
-  corridors: ["4"],
-  corridorColors: ["#3500f5"],
-  color: "#3500f5",
-  toward: "Terminal Kasuari",
-};
-
-function moveStopAfter(stops: BusStop[], moveId: string, anchorId: string): void {
-  const moveIdx = stops.findIndex((s) => s.sh_id === moveId);
-  const anchorIdx = stops.findIndex((s) => s.sh_id === anchorId);
-  if (moveIdx < 0 || anchorIdx < 0 || moveIdx >= anchorIdx) return;
-  const [item] = stops.splice(moveIdx, 1);
-  stops.splice(anchorIdx, 0, item);
-}
-
-function moveStopBefore(stops: BusStop[], moveId: string, anchorId: string): void {
-  const moveIdx = stops.findIndex((s) => s.sh_id === moveId);
-  const anchorIdx = stops.findIndex((s) => s.sh_id === anchorId);
-  if (moveIdx < 0 || anchorIdx < 0 || moveIdx <= anchorIdx) return;
-  const [item] = stops.splice(moveIdx, 1);
-  stops.splice(anchorIdx, 0, item);
-}
-
-function insertStopBefore(stops: BusStop[], newStop: BusStop, anchorId: string): void {
-  if (stops.some((s) => s.sh_id === newStop.sh_id)) return;
-  const anchorIdx = stops.findIndex((s) => s.sh_id === anchorId);
-  if (anchorIdx < 0) return;
-  stops.splice(anchorIdx, 0, newStop);
-}
-
-function insertStopAfter(stops: BusStop[], newStop: BusStop, anchorId: string): void {
-  if (stops.some((s) => s.sh_id === newStop.sh_id)) return;
-  const anchorIdx = stops.findIndex((s) => s.sh_id === anchorId);
-  if (anchorIdx < 0) return;
-  stops.splice(anchorIdx + 1, 0, newStop);
-}
-
-function replaceStop(stops: BusStop[], targetId: string, replacement: BusStop): BusStop[] {
-  return stops.map((s) => (s.sh_id === targetId ? replacement : s));
-}
-
-const FD12_A_SKIP_STOPS = new Set(["0037962", "0037963", "0037350", "0037351"]);
-
 function normalizeLegStops(
-  code: string,
-  dir: Direction,
+  _code: string,
+  _dir: Direction,
   stops: BusStop[],
-  pref = "3501",
+  _pref = "3501",
 ): BusStop[] {
-  if (pref === "63") {
-    const normCode = code.trim().toUpperCase();
-    if (normCode === "K6" && dir === "a") {
-      const last = stops[stops.length - 1];
-      if (!last || last.sh_id !== TERMINAL_MAJALAYA_K6.sh_id) {
-        const existing = stops.find((s) => s.sh_id === TERMINAL_MAJALAYA_K6.sh_id);
-        const rest = existing
-          ? stops.filter((s) => s.sh_id !== TERMINAL_MAJALAYA_K6.sh_id)
-          : stops;
-        return [...rest, existing ?? TERMINAL_MAJALAYA_K6];
-      }
-    }
-    return stops;
-  }
-  if (pref !== "3501") return stops;
-  const normCode = /^\d+$/.test(code) ? `FD${code}` : code;
-  if (normCode === "FD4" && dir === "a") {
-    return replaceStop(stops, "0043671", GEMBONG_TEBASAN_A_FD4);
-  }
-  if (normCode === "FD4" && dir === "b") {
-    return stops.filter((s) => s.sh_id !== "0040334");
-  }
-  if (normCode === "FD5" && dir === "a") {
-    const out = stops.map((s) =>
-      s.sh_id === "0040427"
-        ? markRaw({ ...s, toward: "Park and Ride Mayjen Sungkono" })
-        : s,
-    );
-    moveStopAfter(out, "0040469", "0040196");
-    return out;
-  }
-  if (normCode === "FD5" && dir === "b") {
-    return replaceStop(stops, "0040427", PUNCAK_PERMAI_UTARA_B_FD5);
-  }
-  if (normCode === "FD10" && dir === "a") {
-    const out = [...stops];
-    moveStopAfter(out, "0040338", "0040334");
-    return out;
-  }
-  if (normCode === "FD10" && dir === "b") {
-    const seen = new Set<string>();
-    const out: BusStop[] = [];
-    for (const s of stops) {
-      const next = s.sh_id === "0040334" ? HALTE_PASAR_ATOM_2_FD10 : s;
-      if (seen.has(next.sh_id)) continue;
-      seen.add(next.sh_id);
-      out.push(next);
-    }
-    return out;
-  }
-  if (normCode === "FD6" && dir === "b") {
-    const out = [...stops];
-    moveStopBefore(out, "0040124", "0040125");
-    const last = out[out.length - 1];
-    if (last && last.sh_id !== "0040100") {
-      const existing = out.find((s) => s.sh_id === "0040100") ?? TERMINAL_JOYOBOYO_FD6;
-      out.push(existing);
-    }
-    return out;
-  }
-  if (normCode === "FD8" && dir === "a") {
-    const cleaned = stops.filter((s) => s.sh_id !== "0044472");
-    const tow = cleaned.find((s) => s.sh_id === "0043756") ?? T_O_W_FD8;
-    const out = cleaned[0]?.sh_id === "0043756" ? [...cleaned] : [tow, ...cleaned];
-    if (!out.some((s) => s.sh_id === TAMBAK_SARIOSO_B_FD8.sh_id)) {
-      let lastTowIdx = -1;
-      for (let i = out.length - 1; i >= 0; i--) {
-        if (out[i].sh_id === "0043756") {
-          lastTowIdx = i;
-          break;
-        }
-      }
-      if (lastTowIdx >= 0) {
-        out.splice(lastTowIdx + 1, 0, TAMBAK_SARIOSO_B_FD8);
-      }
-    }
-    return out;
-  }
-  if (normCode === "FD8" && dir === "b") {
-    const trimmed = stops.filter((s) => s.sh_id !== "0044397");
-    return replaceStop(trimmed, "0037374", HALTE_JONO_SOEWOJO_2_FD8);
-  }
-  if (normCode === "FD11" && dir === "a") {
-    const out = [...stops];
-    insertStopAfter(out, APARTEMEN_PUNCAK_KERTAJAYA_A_FD11, "0043379");
-    return out;
-  }
-  if (normCode === "FD12" && dir === "a") {
-    return stops.filter((s) => !FD12_A_SKIP_STOPS.has(s.sh_id));
-  }
-  if (normCode === "FD13" && dir === "a") {
-    return stops.filter((s) => s.sh_id !== "0044434");
-  }
-  if (normCode === "FD13" && dir === "b") {
-    return stops.filter((s) => s.sh_id !== "0044435");
-  }
-  if (normCode === "R5" && dir === "a") {
-    const seen = new Set<string>();
-    const out: BusStop[] = [];
-    for (const s of stops) {
-      const next = s.sh_id === "0042420" ? SIMO_KATRUNGAN_A : s;
-      if (seen.has(next.sh_id)) continue;
-      seen.add(next.sh_id);
-      out.push(next);
-    }
-    return out;
-  }
-  if (normCode === "FD9" && dir === "b") {
-    const out = [...stops];
-    moveStopAfter(out, "0043816", "0037944");
-    return out;
-  }
-  if (normCode !== "FD7" || dir !== "b") return stops;
-  const out = [...stops];
-  moveStopAfter(out, "0043744", "0043421");
-  moveStopAfter(out, "0040353", "0043744");
-  insertStopBefore(out, HALTE_BANDA_A_FD7, "0043421");
-  return out;
+  return stops;
 }
 
 function insertStopsAlongPolyline(
@@ -461,18 +176,6 @@ function fallbackLegStops(
   return matched.map((m) => m.stop);
 }
 
-const LINKED_STOP_ROUTES: Record<string, { code: string; color: string }[]> = {
-  "0043723": [{ code: "FD7", color: "#4e89b7" }],
-  "0043711": [{ code: "R1", color: "#f72626" }],
-  "0037935": [{ code: "8", color: "#0e278b" }],
-};
-
-const STOP_COORD_OVERRIDES: Record<string, [number, number]> = {
-  "0040338": [-7.24275, 112.74485],
-  "0041330": [-7.34335, 112.78639],
-  "0043393": [-7.24098, 112.79780],
-};
-
 function normalizeStopRow(
   r: RawStop,
   pref = "3501",
@@ -527,19 +230,12 @@ function normalizeStopRow(
     "#64748b";
 
   const shId = String(r.sh_id ?? `${lat},${lng}`);
-  const coordOverride = isSurabaya ? STOP_COORD_OVERRIDES[shId] : undefined;
-  for (const extra of isSurabaya ? (LINKED_STOP_ROUTES[shId] ?? []) : []) {
-    if (!corridors.includes(extra.code)) {
-      corridors.push(extra.code);
-      corridorColors.push(extra.color);
-    }
-  }
 
   return markRaw({
     sh_id: shId,
     sh_name: formatStopLabel(String(r.sh_name ?? "Halte").trim()),
-    lat: coordOverride ? coordOverride[0] : lat,
-    lng: coordOverride ? coordOverride[1] : lng,
+    lat,
+    lng,
     kor,
     corridors,
     corridorColors,
@@ -555,34 +251,7 @@ function buildNormalizedStops(rows: RawStop[], pref: string): BusStop[] {
     const stop = normalizeStopRow(r, pref);
     if (stop) stops.push(stop);
   }
-  let filtered = stops;
-  if (pref === "3501") {
-    const hasR1Blauran = stops.some((s) => s.sh_id === "0043723");
-    filtered = stops
-      .filter((s) => s.sh_id !== "0044472" && (!hasR1Blauran || s.sh_id !== "0043711"))
-      .map((s) =>
-        s.sh_id === "0040427"
-          ? markRaw({ ...s, toward: "Park and Ride Mayjen Sungkono" })
-          : s,
-      );
-    const syntheticPairs: [string, BusStop][] = [
-      ["0042420", SIMO_KATRUNGAN_A],
-      ["0043398", APARTEMEN_PUNCAK_KERTAJAYA_A_FD11],
-      ["0043770", TAMBAK_SARIOSO_B_FD8],
-      ["0043744", HALTE_BANDA_A_FD7],
-      ["0040427", PUNCAK_PERMAI_UTARA_B_FD5],
-      ["0043671", GEMBONG_TEBASAN_A_FD4],
-    ];
-    for (const [siblingId, synth] of syntheticPairs) {
-      if (
-        filtered.some((s) => s.sh_id === siblingId) &&
-        !filtered.some((s) => s.sh_id === synth.sh_id)
-      ) {
-        filtered.push(markRaw(synth));
-      }
-    }
-  }
-  return filtered;
+  return stops;
 }
 
 const STALE_AFTER_S = 5 * 60;
@@ -1118,6 +787,7 @@ export const useBusStore = defineStore("buses", {
     locationError: null as string | null,
     locationPanSeq: 0,
     pref: OPERATORS[0].pref,
+    jakartaOnly: true,
     menuLinks: [] as MenuLink[],
     cityPopup: null as CityPopup | null,
     siteConfigPref: "",
@@ -1705,6 +1375,9 @@ export const useBusStore = defineStore("buses", {
         );
         if (!resp.ok) return;
         const json = await resp.json();
+        if (typeof json.jakarta_only === "boolean") {
+          this.jakartaOnly = json.jakarta_only;
+        }
         this.menuLinks = Array.isArray(json.menu_links) ? (json.menu_links as MenuLink[]) : [];
         if (this.pref === targetPref) {
           const rawPopup = json.welcome_popup;
@@ -1973,6 +1646,7 @@ export const useBusStore = defineStore("buses", {
     },
 
     prefetchCity(pref: string) {
+      if (this.jakartaOnly && pref !== "3101") return;
       if (pref === "3101") {
         void this.fetchTjNetwork();
         return;
@@ -2027,6 +1701,10 @@ export const useBusStore = defineStore("buses", {
     },
 
     loadCity(pref: string) {
+      if (this.jakartaOnly && pref !== "3101") {
+        void this.fetchSiteConfig("3101");
+        return;
+      }
       if (pref !== this.pref) {
         if (this.corridors.length > 0 && this.stops.length > 0 && this.pref !== "3101") {
           cityCache.set(this.pref, {

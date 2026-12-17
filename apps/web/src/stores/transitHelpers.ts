@@ -101,7 +101,7 @@ export interface RawStop {
   bold?: boolean;
 }
 
-export type RegionId = "jawa-bali" | "sumatera" | "kalimantan" | "sulawesi";
+export type RegionId = "jawa-bali";
 
 export interface RegionInfo {
   id: RegionId;
@@ -117,27 +117,6 @@ export const REGIONS: RegionInfo[] = [
     label: "Jawa-Bali",
     accent: "#715d80",
     accentHover: "#826d93",
-    accentFg: "#ffffff",
-  },
-  {
-    id: "sumatera",
-    label: "Sumatera & Kep. Riau",
-    accent: "#047857",
-    accentHover: "#059669",
-    accentFg: "#ffffff",
-  },
-  {
-    id: "kalimantan",
-    label: "Kalimantan",
-    accent: "#0d9488",
-    accentHover: "#14b8a6",
-    accentFg: "#ffffff",
-  },
-  {
-    id: "sulawesi",
-    label: "Sulawesi",
-    accent: "#6d28d9",
-    accentHover: "#7c3aed",
     accentFg: "#ffffff",
   },
 ];
@@ -168,23 +147,8 @@ export type TargetCityId =
   | "bandung"
   | "jatim"
   | "bali"
-  | "semarang"
   | "solo"
-  | "banyumas"
-  | "jateng"
-  | "tangerang"
-  | "medan"
-  | "palembang"
-  | "batam"
-  | "pekanbaru"
-  | "aceh"
-  | "banjarbakula"
-  | "balikpapan"
-  | "palu"
-  | "donggala"
-  | "makassar"
-  | "manado"
-  | "bogor";
+  | "jateng";
 
 export interface ExtraStopRoute {
   code: string;
@@ -301,20 +265,6 @@ export const OPERATORS: Operator[] = [
     ringBg: "rgba(194, 65, 12, 0.22)",
   },
   {
-    pref: "0",
-    city: "semarang",
-    shortCode: "SM",
-    label: "Semarang",
-    name: "Trans Semarang & Trans Jateng Semarang Raya",
-    center: [-7.0051, 110.4381],
-    source: "brt",
-    region: "jawa-bali",
-    accent: "#b91c1c",
-    accentHover: "#dc2626",
-    accentFg: "#ffffff",
-    ringBg: "rgba(185, 28, 28, 0.22)",
-  },
-  {
     pref: "60",
     city: "solo",
     shortCode: "SLO",
@@ -329,20 +279,6 @@ export const OPERATORS: Operator[] = [
     ringBg: "rgba(15, 118, 110, 0.22)",
   },
   {
-    pref: "59",
-    city: "banyumas",
-    shortCode: "BMS",
-    label: "Banyumas",
-    name: "Trans Banyumas & Trans Jateng",
-    center: [-7.428331, 109.236722],
-    source: "temanbus",
-    region: "jawa-bali",
-    accent: "#0284c7",
-    accentHover: "#0ea5e9",
-    accentFg: "#ffffff",
-    ringBg: "rgba(2, 132, 199, 0.22)",
-  },
-  {
     pref: "3",
     city: "jateng",
     shortCode: "JTG",
@@ -355,188 +291,6 @@ export const OPERATORS: Operator[] = [
     accentHover: "#b91c1c",
     accentFg: "#ffffff",
     ringBg: "rgba(153, 27, 27, 0.22)",
-  },
-  {
-    pref: "6",
-    city: "tangerang",
-    shortCode: "TNG",
-    label: "Tangerang",
-    name: "Trans Tangerang Tayo",
-    center: [-6.180141, 106.633685],
-    source: "brt",
-    region: "jawa-bali",
-    accent: "#0369a1",
-    accentHover: "#0284c7",
-    accentFg: "#ffffff",
-    ringBg: "rgba(3, 105, 161, 0.22)",
-  },
-  {
-    pref: "68",
-    city: "bogor",
-    shortCode: "BOO/F",
-    label: "Bogor",
-    name: "BisKita Trans Pakuan",
-    center: [-6.597147, 106.806039],
-    source: "temanbus",
-    region: "jawa-bali",
-    accent: "#0267c1",
-    accentHover: "#037be6",
-    accentFg: "#ffffff",
-    ringBg: "rgba(2, 103, 193, 0.22)",
-  },
-  {
-    pref: "3502",
-    city: "medan",
-    shortCode: "MDN",
-    label: "Medan",
-    name: "Trans Medan WB",
-    center: [3.642671, 98.682589],
-    source: "brt",
-    region: "sumatera",
-    accent: "#047857",
-    accentHover: "#059669",
-    accentFg: "#ffffff",
-    ringBg: "rgba(4, 120, 87, 0.22)",
-  },
-  {
-    pref: "13",
-    city: "palembang",
-    shortCode: "BG",
-    label: "Palembang",
-    name: "Trans Musi & Feeder LRT",
-    center: [-2.964593, 104.742944],
-    source: "brt",
-    region: "sumatera",
-    accent: "#be123c",
-    accentHover: "#e11d48",
-    accentFg: "#ffffff",
-    ringBg: "rgba(190, 18, 60, 0.22)",
-  },
-  {
-    pref: "4",
-    city: "batam",
-    shortCode: "BP",
-    label: "Batam",
-    name: "Trans Batam",
-    center: [1.088486, 104.031265],
-    source: "brt",
-    region: "sumatera",
-    accent: "#1e40af",
-    accentHover: "#1d4ed8",
-    accentFg: "#ffffff",
-    ringBg: "rgba(30, 64, 175, 0.22)",
-  },
-  {
-    pref: "70",
-    city: "pekanbaru",
-    shortCode: "BM",
-    label: "Pekanbaru",
-    name: "Trans Metro Pekanbaru",
-    center: [0.500945, 101.448804],
-    source: "brt",
-    region: "sumatera",
-    accent: "#065f46",
-    accentHover: "#047857",
-    accentFg: "#ffffff",
-    ringBg: "rgba(6, 95, 70, 0.22)",
-  },
-  {
-    pref: "9",
-    city: "aceh",
-    shortCode: "BL",
-    label: "Aceh",
-    name: "Trans Koetaradja",
-    center: [5.528812, 95.326565],
-    source: "brt",
-    region: "sumatera",
-    accent: "#166534",
-    accentHover: "#15803d",
-    accentFg: "#ffffff",
-    ringBg: "rgba(22, 101, 52, 0.22)",
-  },
-  {
-    pref: "61",
-    city: "banjarbakula",
-    shortCode: "DA",
-    label: "Banjarbakula",
-    name: "Trans Banjarbakula, Banjarmasin & Banjarbaru",
-    center: [-3.426123, 114.71136],
-    source: "temanbus",
-    region: "kalimantan",
-    accent: "#0d9488",
-    accentHover: "#14b8a6",
-    accentFg: "#ffffff",
-    ringBg: "rgba(13, 148, 136, 0.22)",
-  },
-  {
-    pref: "71",
-    city: "balikpapan",
-    shortCode: "BPN",
-    label: "Balikpapan",
-    name: "Balikpapan City Trans",
-    center: [-1.253674, 116.85239],
-    source: "temanbus",
-    region: "kalimantan",
-    accent: "#4338ca",
-    accentHover: "#4f46e5",
-    accentFg: "#ffffff",
-    ringBg: "rgba(67, 56, 202, 0.22)",
-  },
-  {
-    pref: "12",
-    city: "palu",
-    shortCode: "DN/A",
-    label: "Palu",
-    name: "Trans Palu",
-    center: [-0.814841, 119.875584],
-    source: "brt",
-    region: "sulawesi",
-    accent: "#6d28d9",
-    accentHover: "#7c3aed",
-    accentFg: "#ffffff",
-    ringBg: "rgba(109, 40, 217, 0.22)",
-  },
-  {
-    pref: "11",
-    city: "donggala",
-    shortCode: "DN/B",
-    label: "Donggala",
-    name: "Trans Donggala",
-    center: [-0.767792, 119.76567],
-    source: "brt",
-    region: "sulawesi",
-    accent: "#7e22ce",
-    accentHover: "#9333ea",
-    accentFg: "#ffffff",
-    ringBg: "rgba(126, 34, 206, 0.22)",
-  },
-  {
-    pref: "100",
-    city: "manado",
-    shortCode: "DB",
-    label: "Manado",
-    name: "Trans Manado",
-    center: [1.488675, 124.860216],
-    source: "temanbus",
-    region: "sulawesi",
-    accent: "#b45309",
-    accentHover: "#d97706",
-    accentFg: "#ffffff",
-    ringBg: "rgba(180, 83, 9, 0.22)",
-  },
-  {
-    pref: "23",
-    city: "makassar",
-    shortCode: "MKS",
-    label: "Makassar",
-    name: "Trans Sulsel",
-    center: [-5.1477, 119.4327],
-    source: "brt",
-    region: "sulawesi",
-    accent: "#0eb6d7",
-    accentHover: "#22c5e5",
-    accentFg: "#0f172a",
-    ringBg: "rgba(14, 182, 215, 0.22)",
   },
 ];
 
@@ -599,28 +353,6 @@ const YK_ROUTE_VIA: Record<string, string> = {
 };
 
 const IGNORED_STOP_WORDS = new Set(["halte", "terminal", "shelter", "rsud", "rs"]);
-
-const JTM1: ExtraStopRoute = { code: "JTM1", color: "#36780a", city: "jatim" };
-const JTM2: ExtraStopRoute = { code: "JTM2", color: "#0389d2", city: "jatim" };
-const JTM5: ExtraStopRoute = { code: "JTM5", color: "#340c7e", city: "jatim" };
-
-const EXTRA_BY_ID: Record<string, ExtraStopRoute[]> = {
-  "0042372": [JTM2],
-  "0042278": [JTM2],
-  "0038274": [JTM1, JTM5],
-  "0043849": [JTM5],
-  "0043855": [JTM5],
-  "0043854": [JTM5],
-};
-
-const EXTRA_BY_NAME: Record<string, ExtraStopRoute[]> = {
-  "halte siwalankerto 2": [JTM2],
-  "halte dukuh menanggal": [JTM2],
-  "terminal purabaya": [JTM1, JTM5],
-  "tanjung torawitan a": [JTM5],
-  "tanjung torawitan b": [JTM5],
-  "barunawati b": [JTM5],
-};
 
 export function compactCode(code: string): string {
   return code.replace(/\s+/g, "");
@@ -883,15 +615,10 @@ function parseCorridorRank(code: string): [number, number, string] {
 }
 
 export function extraStopRoutes(
-  stop: Pick<BusStop, "sh_id" | "sh_name">,
-  pref = "3501",
+  _stop: Pick<BusStop, "sh_id" | "sh_name">,
+  _pref = "3501",
 ): ExtraStopRoute[] {
-  if (pref !== "3501") return [];
-  return (
-    EXTRA_BY_ID[stop.sh_id] ??
-    EXTRA_BY_NAME[stop.sh_name.trim().toLowerCase()] ??
-    []
-  );
+  return [];
 }
 
 export function compareCorridorCodes(a: string, b: string): number {

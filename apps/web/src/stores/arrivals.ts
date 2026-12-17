@@ -5,7 +5,6 @@ import {
   projectPointOnLineRange,
   projectStopToLine,
 } from "./polylineUtils";
-import { patchSurabayaCorridorPoints } from "./sbPolylinePatches";
 import {
   type Bus,
   type BusStop,
@@ -16,7 +15,6 @@ import {
   type TargetCityId,
   busMatchesDirection,
   compareCorridorCodes,
-  corridorCode,
   corridorHasTwoDirections,
   extraStopRoutes,
   findCorridorByCode,
@@ -29,22 +27,8 @@ import {
   trackingCorridorKey,
   wordOverlap,
 } from "./transitHelpers";
-import { patchYogyakartaCorridorPoints } from "./ykPolylinePatches";
-import { getCustomCorridorPoints } from "./customRoutes";
 
 const legPointsCache = new WeakMap<Corridor, { a?: LatLng[]; b?: LatLng[] }>();
-
-function patchCorridorPoints(
-  code: string,
-  dir: Direction,
-  pts: LatLng[],
-  pref = "3501",
-): LatLng[] {
-  if (pts.length < 2) return pts;
-  if (pref === "1") return patchYogyakartaCorridorPoints(code, dir, pts);
-  if (pref === "3501" || !pref) return patchSurabayaCorridorPoints(code, dir, pts);
-  return pts;
-}
 
 export function corridorLegPoints(corridor: Corridor, dir: Direction): LatLng[] {
   let entry = legPointsCache.get(corridor);
@@ -54,15 +38,8 @@ export function corridorLegPoints(corridor: Corridor, dir: Direction): LatLng[] 
   }
   const hit = entry[dir];
   if (hit) return hit;
-  const code = corridorCode(corridor);
-  const pref = String(corridor.pref ?? "3501");
-  const custom = getCustomCorridorPoints(pref, code, dir);
-  if (custom && custom.length >= 2) {
-    entry[dir] = custom;
-    return custom;
-  }
   const encoded = dir === "a" ? corridor.points_a : corridor.points_b;
-  const pts = patchCorridorPoints(code, dir, decodePolyline(encoded), pref);
+  const pts = decodePolyline(encoded);
   entry[dir] = pts;
   return pts;
 }

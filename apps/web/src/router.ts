@@ -39,11 +39,7 @@ function isCityId(s: string): s is CityId {
   return Object.prototype.hasOwnProperty.call(CITY_PREF, s);
 }
 
-const LEGACY_CITY_SLUGS: Record<string, CityId> = {
-  "trans-musi": "palembang",
-  banjarmasin: "banjarbakula",
-  banjarbaru: "banjarbakula",
-};
+const LEGACY_CITY_SLUGS: Record<string, CityId> = {};
 
 const CITY_SLUG_PATTERN = [...OPERATORS.map((op) => op.city), ...Object.keys(LEGACY_CITY_SLUGS)]
   .sort((a, b) => b.length - a.length)

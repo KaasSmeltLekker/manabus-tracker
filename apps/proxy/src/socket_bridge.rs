@@ -1,7 +1,3 @@
-use rust_socketio::{
-    asynchronous::{Client, ClientBuilder},
-    Event, Payload, TransportType,
-};
 use serde::{Deserialize, Deserializer, Serialize};
 use socketioxide::{
     extract::{Data, SocketRef},
@@ -43,9 +39,6 @@ const OPERATORS: &[(&str, i64)] = &[
 
 pub const STALE_AFTER_S: i64 = 5 * 60;
 pub const DROP_AFTER_S: i64 = 60 * 60;
-const UPSTREAM_SILENCE_S: i64 = 90;
-const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const UPSTREAM_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Bus {
@@ -154,10 +147,6 @@ impl UpstreamHealth {
 
     pub fn mark_event(&self, now: i64) {
         self.last_event_unix.store(now, Ordering::Relaxed);
-    }
-
-    pub fn reset_event(&self) {
-        self.last_event_unix.store(0, Ordering::Relaxed);
     }
 
     pub fn is_connected(&self) -> bool {
@@ -441,10 +430,6 @@ pub(crate) fn jateng_mirrored_target_pref(kor: &str) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn is_jateng_mirrored_for_pref(target_pref: &str, kor: &str) -> bool {
-    jateng_mirrored_target_pref(kor) == Some(target_pref)
-}
-
 pub(crate) fn prefix_corridor_code(prefix: &str, kor: Option<String>) -> Option<String> {
     kor.and_then(|s| {
         let trimmed = s.trim();
@@ -590,131 +575,6 @@ pub fn register_namespace(io: &SocketIo, cache: LiveCache) {
             let _ = s.emit("snapshot", &[snap]);
         });
     });
-}
-
-pub fn spawn_upstream(url: String, io: SocketIo, cache: LiveCache, health: UpstreamHealth) {
-    tokio::spawn(async move {
-        let last_event = Arc::new(AtomicI64::new(now_unix()));
-        let mut retry_delay_s: u64 = 2;
-        loop {
-            match tokio::time::timeout(
-                UPSTREAM_CONNECT_TIMEOUT,
-                connect_upstream(&url, io.clone(), cache.clone(), last_event.clone(), health.clone()),
-            )
-            .await
-            {
-                Ok(Ok(client)) => {
-                    retry_delay_s = 2;
-                    last_event.store(now_unix(), Ordering::Relaxed);
-                    loop {
-                        tokio::time::sleep(Duration::from_secs(15)).await;
-                        let silent = now_unix() - last_event.load(Ordering::Relaxed);
-                        if silent > UPSTREAM_SILENCE_S {
-                            tracing::warn!(silent, "upstream silent, reconnecting");
-                            health.set_connected(false);
-                            let _ = tokio::time::timeout(
-                                UPSTREAM_DISCONNECT_TIMEOUT,
-                                client.disconnect(),
-                            )
-                            .await;
-                            break;
-                        }
-                    }
-                }
-                Ok(Err(e)) => {
-                    health.set_connected(false);
-                    tracing::error!("upstream connect failed: {e:#}, retrying in {retry_delay_s}s");
-                    tokio::time::sleep(Duration::from_secs(retry_delay_s)).await;
-                    retry_delay_s = (retry_delay_s * 2).min(30);
-                }
-                Err(_) => {
-                    health.set_connected(false);
-                    tracing::warn!("upstream connect timed out, retrying in {retry_delay_s}s");
-                    tokio::time::sleep(Duration::from_secs(retry_delay_s)).await;
-                    retry_delay_s = (retry_delay_s * 2).min(30);
-                }
-            }
-        }
-    });
-}
-
-async fn connect_upstream(
-    url: &str,
-    io: SocketIo,
-    cache: LiveCache,
-    last_event: Arc<AtomicI64>,
-    health: UpstreamHealth,
-) -> anyhow::Result<Client> {
-    let close_last_event = last_event.clone();
-    let connect_health = health.clone();
-    let close_health = health.clone();
-    let event_health = health;
-    let client = ClientBuilder::new(url)
-        .transport_type(TransportType::Websocket)
-        .reconnect(true)
-        .reconnect_on_disconnect(true)
-        .on(Event::Connect, move |_, _| {
-            let connect_health = connect_health.clone();
-            Box::pin(async move {
-                connect_health.set_connected(true);
-                tracing::info!("upstream socket connected");
-            })
-        })
-        .on(Event::Close, move |_, _| {
-            let close_last_event = close_last_event.clone();
-            let close_health = close_health.clone();
-            Box::pin(async move {
-                close_last_event.store(0, Ordering::Relaxed);
-                close_health.set_connected(false);
-                close_health.reset_event();
-                tracing::warn!("upstream socket closed");
-            })
-        })
-        .on(Event::Error, |p, _| {
-            Box::pin(async move { tracing::warn!(?p, "upstream socket error") })
-        })
-        .on_any(move |event, payload, _| {
-            let (io, cache, last_event, event_health) = (
-                io.clone(),
-                cache.clone(),
-                last_event.clone(),
-                event_health.clone(),
-            );
-            Box::pin(async move {
-                let name = event.as_str();
-                let Some(pref) = name.strip_prefix("BRT-") else { return };
-                let now = now_unix();
-                last_event.store(now, Ordering::Relaxed);
-                event_health.mark_event(now);
-                event_health.set_connected(true);
-                if operator_offset(pref).is_none() {
-                    return;
-                }
-                let Payload::Text(values) = payload else { return };
-                for v in values {
-                    match serde_json::from_value::<RawBus>(v) {
-                        Ok(raw) => {
-                            if let Some(sby_bus) = cache.ingest_mirrored_jtm_into_sby(pref, &raw, now) {
-                                broadcast_bus(&io, &sby_bus);
-                            }
-                            if let Some(jtg_bus) = cache.ingest_mirrored_jateng(pref, &raw, now) {
-                                broadcast_bus(&io, &jtg_bus);
-                            }
-                            if let Some(da_bus) = cache.ingest_mirrored_da_into_61(pref, &raw, now) {
-                                broadcast_bus(&io, &da_bus);
-                            }
-                            if let Some(bus) = cache.ingest(pref, raw, now) {
-                                broadcast_bus(&io, &bus);
-                            }
-                        }
-                        Err(e) => tracing::debug!(%pref, "unparseable bus: {e}"),
-                    }
-                }
-            })
-        })
-        .connect()
-        .await?;
-    Ok(client)
 }
 
 #[cfg(test)]

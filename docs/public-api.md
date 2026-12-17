@@ -23,7 +23,7 @@ API JSON *read-only* dari `manabus-proxy`. No need for an API key, CORS is alrea
 - **`stops` (Jakarta)**: Field `id`-nya pakai *slug* nama halte/bus stop huruf kecil (contoh: `petojo`, `monumen-nasional`) dan `is_hub` (`true` buat halte BRT, `false` buat bus stop non-BRT), jadi bukan pakai kode internal *upstream* yang bikin pusing.
 - **`buses`**: Format datanya sudah diseragamkan (`id`, `name`, `plate`, `corridor`, `lat`, `lng`, `heading`, `speed_kmh`, `passengers`, `toward`, `next_stop_id`, `prev_stop_id`, `fix_age_s`, `stopped_s`, `stale`, `parked`).
 
-## Kode `:city` (26 Wilayah)
+## Kode `:city` (8 Wilayah)
 
 Bebas mau pakai *slug* nama kota, singkatan, atau kode `pref`-nya:
 
@@ -32,29 +32,11 @@ Bebas mau pakai *slug* nama kota, singkatan, atau kode `pref`-nya:
 | DKI Jakarta | Transjakarta | `jakarta`, `dki`, `dki-jakarta`, `jkt`, `tj`, `b`, `3101` |
 | Kota Surabaya | Suroboyo Bus | `surabaya`, `sby`, `sb`, `3501` |
 | Yogyakarta | Trans Jogja Istimewa | `yogyakarta`, `jogja`, `yk`, `1` |
-| Kota Semarang | Trans Semarang | `semarang`, `sm`, `smg`, `0` |
-| Jawa Tengah | Trans Jateng | `jateng`, `jawa-tengah`, `jt`, `jtg`, `3` |
-| Kota Batam | Trans Batam | `batam`, `btm`, `bp`, `4` |
+| Kota Bandung (Teman Bus) | Metro Jabar Trans | `bandung`, `mjt`, `bdo`, `bd`, `63` |
 | Jawa Timur | Trans Jatim | `jatim`, `jawa-timur`, `jtm`, `5` |
-| Kota Tangerang | Trans Tangerang Tayo | `tangerang`, `tng`, `tgr`, `tayo`, `6` |
-| Kota Pekanbaru | Trans Metro Pekanbaru | `pekanbaru`, `pku`, `bm`, `70` |
-| Kota Banjarmasin | Trans Banjarmasin | `banjarmasin`, `bjm`, `7` |
-| Aceh | Trans Koetaradja | `aceh`, `koetaradja`, `banda-aceh`, `bl`, `9` |
-| Kota Banjarbaru | Trans Banjarbaru | `banjarbaru`, `bjb`, `10` |
-| Kab. Donggala | Trans Donggala | `donggala`, `dgl`, `dn/b`, `11` |
-| Kota Palu | Trans Palu | `palu`, `plw`, `dn/a`, `12` |
-| Kota Palembang | Trans Musi & Feeder LRT | `palembang`, `plg`, `bg`, `13` |
-| Kota Medan | Trans Medan WB | `medan`, `mdn`, `3502` |
-| Bali | Trans Metro Dewata | `bali`, `dewata`, `denpasar`, `15` |
-| Kab. Banyumas (Teman Bus) | Trans Banyumas | `banyumas`, `purwokerto`, `bms`, `59` |
+| Bali | Trans Metro Dewata, Sarbagita & Intaran | `bali`, `dewata`, `sarbagita`, `intaran`, `denpasar`, `dk`, `15` |
 | Kota Surakarta (Teman Bus) | Batik Solo Trans | `solo`, `surakarta`, `bst`, `slo`, `soc`, `60` |
-| Banjarbakula (Teman Bus) | Trans Banjarbakula | `banjarbakula`, `trans-banjarbakula`, `bkl`, `da`, `kalsel`, `61` |
-| Kota Bandung (Teman Bus) | Metro Jabar Trans | `bandung`, `mjt`, `bdo`, `63` |
-| Kota Palembang (Teman Bus) | Trans Musi | `trans-musi`, `musi`, `palembang-bts`, `msi`, `64` |
-| Kota Balikpapan (Teman Bus) | Balikpapan City Trans | `balikpapan`, `bct`, `bpn`, `71` |
-| Kota Manado (Teman Bus) | Trans Manado | `manado`, `mdc`, `db`, `100` |
-| Kota Makassar | Trans Sulsel | `makassar`, `mks`, `sulsel`, `mamminasata`, `dd`, `23` |
-| Kota Bogor | BisKita Trans Pakuan | `bogor`, `biskita`, `pakuan`, `bgr`, `boo`, `boo/f`, `68` |
+| Jawa Tengah | Trans Jateng | `jateng`, `jawa-tengah`, `jt`, `jtg`, `3` |
 
 ## Contoh Penggunaan
 
@@ -63,4 +45,4 @@ curl "http://localhost:8080/api/v1/cities/jakarta/buses?corridor=1&include_stale
 curl "http://localhost:8080/api/v1/cities/jakarta/corridors/1/stops"
 curl "http://localhost:8080/api/v1/cities/jakarta/stops?q=petojo"
 curl "http://localhost:8080/api/v1/cities/surabaya/buses?corridor=R1"
-curl "http://localhost:8080/api/v1/cities/bogor/corridors"
+curl "http://localhost:8080/api/v1/cities/bandung/corridors"

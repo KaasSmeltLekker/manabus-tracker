@@ -1,16 +1,11 @@
 mod admin;
-mod bali;
-mod bogor;
-mod crypto;
 mod jakarta;
 mod public_api;
 mod socket_bridge;
-mod temanbus;
 
 use admin::{
-    apply_corridor_overrides, apply_leg_stop_overrides_full, apply_stop_overrides, norm_code,
-    resolve_upstream_leg_endpoints_with_dir, verify_secret, AdminStore, CityPopup, CustomBus,
-    CustomCorridor, CustomStop, GistConfig, MenuLink,
+    verify_secret, AdminStore, CityPopup, CustomBus, CustomCorridor, CustomStop, GistConfig,
+    MenuLink,
 };
 use axum::{
     body::Bytes,
@@ -20,13 +15,11 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
-use crypto::AesKey;
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header as JwtHeader, Validation};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use socketioxide::SocketIo;
-use std::collections::{HashMap, HashSet};
-use std::future::Future;
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{
@@ -34,11 +27,10 @@ use std::sync::{
     Arc, Mutex as StdMutex,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
-const TOKEN_TTL: Duration = Duration::from_secs(5 * 60);
 const CACHE_FRESH_TTL: Duration = Duration::from_secs(15 * 60);
 const CACHE_STALE_TTL: Duration = Duration::from_secs(60 * 60);
 const MAX_CACHE_ENTRIES: usize = 512;
@@ -149,6 +141,7 @@ impl AdminSessionManager {
 }
 
 #[derive(Clone)]
+#[allow(dead_code)]
 struct CachedEntry {
     body: Bytes,
     fetched_at: Instant,
@@ -203,10 +196,6 @@ impl AdminRateLimiter {
 }
 
 pub(crate) struct AppState {
-    http: reqwest::Client,
-    gps_api_base: String,
-    socket_api_base: String,
-    gps_key: AesKey,
     default_pref: String,
     env_path: Option<PathBuf>,
     admin_username: Option<String>,
@@ -214,30 +203,41 @@ pub(crate) struct AppState {
     pub(crate) admin_store: AdminStore,
     pub(crate) live: socket_bridge::LiveCache,
     pub(crate) upstream_health: socket_bridge::UpstreamHealth,
-    pub(crate) temanbus: Option<Arc<temanbus::TemanBusClient>>,
-    pub(crate) temanbus_health: Option<socket_bridge::UpstreamHealth>,
-    pub(crate) bali: Option<Arc<bali::BaliClient>>,
-    pub(crate) bogor: Option<Arc<bogor::BogorClient>>,
     pub(crate) jakarta: Option<Arc<jakarta::JakartaClient>>,
     pub(crate) jakarta_health: Option<socket_bridge::UpstreamHealth>,
     io: SocketIo,
-    token_cache: RwLock<Option<(String, Instant)>>,
-    token_refresh_lock: Mutex<()>,
     response_cache: RwLock<HashMap<String, CachedEntry>>,
-    in_flight: Mutex<HashSet<String>>,
     admin_limiter: AdminRateLimiter,
     admin_sessions: AdminSessionManager,
     pub(crate) public_limiter: public_api::PublicRateLimiter,
     pub(crate) trust_proxy: bool,
+    pub(crate) jakarta_only: bool,
     allowed_origins: Vec<HeaderValue>,
 }
 
-fn is_fresh(age: Duration) -> bool {
-    age < CACHE_FRESH_TTL
+fn parse_jakarta_only_flag(val: Option<&str>) -> bool {
+    let Some(raw) = val else {
+        return true;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    !matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
 }
 
-fn is_stale(age: Duration) -> bool {
-    age < CACHE_STALE_TTL
+fn city_paused_response() -> Response {
+    no_store_json(
+        StatusCode::SERVICE_UNAVAILABLE,
+        serde_json::json!({
+            "ok": false,
+            "paused": true,
+            "error": "coming soon",
+        }),
+    )
 }
 
 fn json_bytes_response(body: Bytes, cache_control: &'static str) -> Response {
@@ -291,28 +291,6 @@ fn cache_insert(cache: &mut HashMap<String, CachedEntry>, key: String, entry: Ca
         }
     }
     cache.insert(key, entry);
-}
-
-async fn warm_entry<F, Fut>(state: &AppState, key: String, fetcher: F)
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = anyhow::Result<Value>>,
-{
-    if let Ok(v) = fetcher().await {
-        if v.get("data").is_some() {
-            if let Ok(vec) = serde_json::to_vec(&v) {
-                let mut guard = state.response_cache.write().await;
-                cache_insert(
-                    &mut guard,
-                    key,
-                    CachedEntry {
-                        body: Bytes::from(vec),
-                        fetched_at: Instant::now(),
-                    },
-                );
-            }
-        }
-    }
 }
 
 fn parse_cors_origins(raw: &str) -> Vec<HeaderValue> {
@@ -424,34 +402,14 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| PathBuf::from("admin_overrides.json"));
     let admin_store = AdminStore::load_with_gist(admin_data_path, GistConfig::from_env(http.clone())).await;
 
+    let jakarta_only = parse_jakarta_only_flag(std::env::var("JAKARTA_ONLY").ok().as_deref());
+    tracing::info!(jakarta_only, "non-Jakarta NGI upstreams paused");
+
     let (socket_layer, io) = SocketIo::new_layer();
     let live = socket_bridge::LiveCache::default();
     let upstream_health = socket_bridge::UpstreamHealth::new();
     socket_bridge::register_namespace(&io, live.clone());
-    socket_bridge::spawn_upstream(
-        std::env::var("SOCKET_API_BASE")?,
-        io.clone(),
-        live.clone(),
-        upstream_health.clone(),
-    );
 
-    let temanbus = temanbus::TemanBusClient::from_env(http.clone());
-    let temanbus_health = if let Some(tb) = temanbus.as_ref().filter(|c| c.stream_api_base().is_some()) {
-        let tb_health = socket_bridge::UpstreamHealth::new();
-        temanbus::spawn_stream(tb.clone(), io.clone(), live.clone(), tb_health.clone());
-        Some(tb_health)
-    } else {
-        None
-    };
-
-    let bali = bali::BaliClient::from_env(http.clone());
-    if let Some(b) = bali.as_ref() {
-        b.clone().spawn_poller(io.clone(), live.clone());
-    }
-    let bogor = bogor::BogorClient::from_env(http.clone());
-    if let Some(bg) = bogor.as_ref() {
-        bg.clone().spawn_poller(io.clone(), live.clone());
-    }
     let jakarta = jakarta::JakartaClient::from_env(http.clone());
     let jakarta_health = if let Some(tj) = jakarta.as_ref() {
         let tj_health = socket_bridge::UpstreamHealth::new();
@@ -465,34 +423,24 @@ async fn main() -> anyhow::Result<()> {
     let allowed_origins = resolve_allowed_origins(&allow_origin);
 
     let state = Arc::new(AppState {
-        http,
-        gps_api_base: std::env::var("GPS_API_BASE")?,
-        socket_api_base: std::env::var("SOCKET_API_BASE")?,
-        gps_key: AesKey::from_secret(&std::env::var("GPS_KEY")?)?,
-        default_pref: std::env::var("DEFAULT_PREF").unwrap_or_else(|_| "3501".into()),
+        default_pref: std::env::var("DEFAULT_PREF").unwrap_or_else(|_| "3101".into()),
         env_path,
         admin_username,
         admin_secret,
         admin_store,
         live,
         upstream_health,
-        temanbus,
-        temanbus_health,
-        bali,
-        bogor,
         jakarta,
         jakarta_health,
         io,
-        token_cache: RwLock::new(None),
-        token_refresh_lock: Mutex::new(()),
         response_cache: RwLock::new(HashMap::new()),
-        in_flight: Mutex::new(HashSet::new()),
         admin_limiter: AdminRateLimiter::new(),
         admin_sessions: AdminSessionManager::from_env(),
         public_limiter: public_api::PublicRateLimiter::new(),
         trust_proxy: std::env::var("TRUST_PROXY")
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")),
+        jakarta_only,
         allowed_origins,
     });
 
@@ -509,50 +457,6 @@ async fn main() -> anyhow::Result<()> {
             sync_fake_buses(&fake_bus_state).await;
             tokio::time::sleep(Duration::from_secs(20)).await;
         }
-    });
-
-    let warm_state = state.clone();
-    tokio::spawn(async move {
-        let _ = get_gps_token(&warm_state).await;
-        tokio::join!(
-            warm_entry(&warm_state, "corridors:3501".into(), || fetch_corridors_merged(&warm_state, "3501")),
-            warm_entry(&warm_state, "routes:3501".into(), || fetch_routes_merged(&warm_state, "3501")),
-            warm_entry(&warm_state, "corridors:1".into(), || fetch_corridors_merged(&warm_state, "1")),
-            warm_entry(&warm_state, "routes:1".into(), || fetch_routes_merged(&warm_state, "1")),
-            warm_entry(&warm_state, "corridors:5".into(), || fetch_corridors_merged(&warm_state, "5")),
-            warm_entry(&warm_state, "routes:5".into(), || fetch_routes_merged(&warm_state, "5")),
-            warm_entry(&warm_state, "corridors:15".into(), || fetch_corridors_merged(&warm_state, "15")),
-            warm_entry(&warm_state, "routes:15".into(), || fetch_routes_merged(&warm_state, "15")),
-            warm_entry(&warm_state, "corridors:0".into(), || fetch_corridors_merged(&warm_state, "0")),
-            warm_entry(&warm_state, "routes:0".into(), || fetch_routes_merged(&warm_state, "0")),
-        );
-        if warm_state.temanbus.is_some() {
-            tokio::join!(
-                warm_entry(&warm_state, "corridors:63".into(), || fetch_corridors_merged(&warm_state, "63")),
-                warm_entry(&warm_state, "routes:63".into(), || fetch_routes_merged(&warm_state, "63")),
-                warm_entry(&warm_state, "corridors:59".into(), || fetch_corridors_merged(&warm_state, "59")),
-                warm_entry(&warm_state, "routes:59".into(), || fetch_routes_merged(&warm_state, "59")),
-                warm_entry(&warm_state, "corridors:60".into(), || fetch_corridors_merged(&warm_state, "60")),
-                warm_entry(&warm_state, "routes:60".into(), || fetch_routes_merged(&warm_state, "60")),
-            );
-        }
-        for pref in ["3", "4", "6", "7", "9", "10", "11", "12", "13", "23", "70", "3502"] {
-            warm_entry(&warm_state, format!("corridors:{pref}"), || fetch_corridors_merged(&warm_state, pref)).await;
-            warm_entry(&warm_state, format!("routes:{pref}"), || fetch_routes_merged(&warm_state, pref)).await;
-        }
-        if warm_state.temanbus.is_some() {
-            for pref in ["61", "64", "71", "100"] {
-                warm_entry(&warm_state, format!("corridors:{pref}"), || fetch_corridors_merged(&warm_state, pref)).await;
-                warm_entry(&warm_state, format!("routes:{pref}"), || fetch_routes_merged(&warm_state, pref)).await;
-            }
-        }
-        if warm_state.bogor.is_some() {
-            tokio::join!(
-                warm_entry(&warm_state, "corridors:68".into(), || fetch_corridors_merged(&warm_state, "68")),
-                warm_entry(&warm_state, "routes:68".into(), || fetch_routes_merged(&warm_state, "68")),
-            );
-        }
-        tracing::info!("cache prewarmed");
     });
 
     let public_app = public_api::router()
@@ -690,178 +594,12 @@ async fn get_status(
             "ok": true,
             "upstream_connected": upstream_connected,
             "jakarta_connected": jakarta_connected,
+            "jakarta_only": state.jakarta_only,
             "last_event_age_s": last_event_age_s,
             "buses": buses,
             "uptime_s": uptime_s,
         }),
     )
-}
-
-async fn invalidate_gps_token(state: &AppState) {
-    let mut guard = state.token_cache.write().await;
-    *guard = None;
-}
-
-async fn get_gps_token(state: &AppState) -> anyhow::Result<String> {
-    {
-        let guard = state.token_cache.read().await;
-        if let Some((tok, fetched_at)) = guard.as_ref() {
-            if fetched_at.elapsed() < TOKEN_TTL {
-                return Ok(tok.clone());
-            }
-        }
-    }
-    let _refresh_guard = state.token_refresh_lock.lock().await;
-    {
-        let guard = state.token_cache.read().await;
-        if let Some((tok, fetched_at)) = guard.as_ref() {
-            if fetched_at.elapsed() < TOKEN_TTL {
-                return Ok(tok.clone());
-            }
-        }
-    }
-    let resp = state
-        .http
-        .get(format!("{}getToken", state.gps_api_base))
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        anyhow::bail!("getToken status {}", resp.status());
-    }
-    let body = resp.text().await?;
-    let plaintext = state.gps_key.decrypt_from_b64(body.trim())?;
-    let parsed: Value = serde_json::from_str(&plaintext)?;
-    let token = parsed["data"]["token"]
-        .as_str()
-        .map(String::from)
-        .ok_or_else(|| anyhow::anyhow!("no token in response"))?;
-    let mut guard = state.token_cache.write().await;
-    *guard = Some((token.clone(), Instant::now()));
-    Ok(token)
-}
-
-#[allow(dead_code)]
-async fn get_socket_auth_token(state: &AppState) -> anyhow::Result<String> {
-    let plaintext = serde_json::json!({ "email": "user@mail.com", "id": "0" }).to_string();
-    let encrypted = state.gps_key.encrypt_to_b64(&plaintext);
-    let body = serde_json::json!({ "value": encrypted });
-
-    let resp = state
-        .http
-        .post(format!("{}api/authToken", state.socket_api_base))
-        .json(&body)
-        .send()
-        .await?
-        .text()
-        .await?;
-
-    let decrypted = state.gps_key.decrypt_from_b64(resp.trim())?;
-    let parsed: Value = serde_json::from_str(&decrypted)?;
-    parsed["data"]["token"]
-        .as_str()
-        .map(String::from)
-        .ok_or_else(|| anyhow::anyhow!("no token in authToken response"))
-}
-
-async fn cached_json_bytes<F, Fut>(
-    state: Arc<AppState>,
-    key: String,
-    fetcher: F,
-) -> Result<Bytes, StatusCode>
-where
-    F: FnOnce(Arc<AppState>) -> Fut + Send + 'static,
-    Fut: Future<Output = anyhow::Result<Value>> + Send,
-{
-    let cached = {
-        let guard = state.response_cache.read().await;
-        guard.get(&key).cloned()
-    };
-    if let Some(ref entry) = cached {
-        let age = entry.fetched_at.elapsed();
-        if is_fresh(age) {
-            return Ok(entry.body.clone());
-        }
-        if is_stale(age) {
-            let should_refresh = {
-                let mut inflight = state.in_flight.lock().await;
-                inflight.insert(key.clone())
-            };
-            if should_refresh {
-                let bg_state = state.clone();
-                let bg_key = key.clone();
-                tokio::spawn(async move {
-                    if let Ok(v) = fetcher(bg_state.clone()).await {
-                        if v.get("data").is_some() {
-                            if let Ok(vec) = serde_json::to_vec(&v) {
-                                let mut guard = bg_state.response_cache.write().await;
-                                cache_insert(
-                                    &mut guard,
-                                    bg_key.clone(),
-                                    CachedEntry {
-                                        body: Bytes::from(vec),
-                                        fetched_at: Instant::now(),
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    let mut inflight = bg_state.in_flight.lock().await;
-                    inflight.remove(&bg_key);
-                });
-            }
-            return Ok(entry.body.clone());
-        }
-    }
-
-    match fetcher(state.clone()).await {
-        Ok(v) => {
-            let bytes = Bytes::from(serde_json::to_vec(&v).unwrap_or_default());
-            if v.get("data").is_some() {
-                let mut guard = state.response_cache.write().await;
-                cache_insert(
-                    &mut guard,
-                    key,
-                    CachedEntry {
-                        body: bytes.clone(),
-                        fetched_at: Instant::now(),
-                    },
-                );
-            }
-            Ok(bytes)
-        }
-        Err(e) => {
-            if let Some(entry) = cached {
-                tracing::warn!(%key, "upstream fetch failed, serving stale cache: {e:#}");
-                return Ok(entry.body);
-            }
-            tracing::warn!(%key, "upstream fetch failed: {e:#}");
-            Err(StatusCode::BAD_GATEWAY)
-        }
-    }
-}
-
-pub(crate) async fn cached_json_value<F, Fut>(
-    state: Arc<AppState>,
-    key: String,
-    fetcher: F,
-) -> Result<Value, StatusCode>
-where
-    F: FnOnce(Arc<AppState>) -> Fut + Send + 'static,
-    Fut: Future<Output = anyhow::Result<Value>> + Send,
-{
-    let bytes = cached_json_bytes(state, key, fetcher).await?;
-    serde_json::from_slice::<Value>(&bytes).map_err(|_| StatusCode::BAD_GATEWAY)
-}
-
-async fn serve_cached<F, Fut>(state: Arc<AppState>, key: String, fetcher: F) -> Response
-where
-    F: FnOnce(Arc<AppState>) -> Fut + Send + 'static,
-    Fut: Future<Output = anyhow::Result<Value>> + Send,
-{
-    match cached_json_bytes(state, key, fetcher).await {
-        Ok(bytes) => json_bytes_response(bytes, "no-store"),
-        Err(status) => no_store_json(status, serde_json::json!({ "error": "upstream unavailable" })),
-    }
 }
 
 async fn get_trans(
@@ -872,29 +610,7 @@ async fn get_trans(
     if let Some(resp) = check_internal_rate(&state, &headers, addr) {
         return resp;
     }
-    serve_cached(state, "trans".into(), |st| async move {
-        fetch_trans(&st).await
-    })
-    .await
-}
-
-async fn fetch_trans(state: &AppState) -> anyhow::Result<Value> {
-    let token = get_gps_token(state).await?;
-    let resp = state
-        .http
-        .get(format!("{}getTrans", state.gps_api_base))
-        .bearer_auth(token)
-        .send()
-        .await?;
-    let status = resp.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        invalidate_gps_token(state).await;
-        anyhow::bail!("upstream auth status {status}");
-    }
-    if !status.is_success() {
-        anyhow::bail!("upstream status {status}");
-    }
-    Ok(resp.json::<Value>().await?)
+    city_paused_response()
 }
 
 #[derive(Deserialize)]
@@ -907,188 +623,6 @@ fn resolve_pref<'a>(requested: Option<&'a str>, default: &'a str) -> &'a str {
         Some(p) if socket_bridge::operator_offset(p).is_some() => p,
         _ => default,
     }
-}
-
-async fn fetch_with_cache<F, Fut>(
-    state: &AppState,
-    raw_key: String,
-    fetcher: F,
-) -> anyhow::Result<Value>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = anyhow::Result<Value>>,
-{
-    let cached = {
-        let guard = state.response_cache.read().await;
-        guard.get(&raw_key).cloned()
-    };
-    if let Some(entry) = &cached {
-        if is_fresh(entry.fetched_at.elapsed()) {
-            if let Ok(parsed) = serde_json::from_slice::<Value>(&entry.body) {
-                return Ok(parsed);
-            }
-        }
-    }
-    match fetcher().await {
-        Ok(val) => {
-            if val.get("data").is_some() {
-                if let Ok(vec) = serde_json::to_vec(&val) {
-                    let mut guard = state.response_cache.write().await;
-                    cache_insert(
-                        &mut guard,
-                        raw_key,
-                        CachedEntry {
-                            body: Bytes::from(vec),
-                            fetched_at: Instant::now(),
-                        },
-                    );
-                }
-            }
-            Ok(val)
-        }
-        Err(e) => {
-            if let Some(entry) = cached {
-                if let Ok(parsed) = serde_json::from_slice::<Value>(&entry.body) {
-                    tracing::warn!(%raw_key, "raw upstream fetch failed, serving stale cache: {e:#}");
-                    return Ok(parsed);
-                }
-            }
-            Err(e)
-        }
-    }
-}
-
-async fn fetch_temanbus_raw_routes(
-    state: &AppState,
-    bts_id: &str,
-    pref: &str,
-) -> anyhow::Result<Value> {
-    let client = state
-        .temanbus
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("temanbus disabled"))?;
-    fetch_with_cache(state, format!("raw:tb:routes:{pref}"), || {
-        client.fetch_routes(bts_id, pref)
-    })
-    .await
-}
-
-async fn fetch_temanbus_raw_stops(
-    state: &AppState,
-    bts_id: &str,
-    pref: &str,
-) -> anyhow::Result<Value> {
-    let client = state
-        .temanbus
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("temanbus disabled"))?;
-    fetch_with_cache(state, format!("raw:tb:stops:{pref}"), || {
-        client.fetch_stops(bts_id, pref)
-    })
-    .await
-}
-
-async fn fetch_bogor_raw_routes(state: &AppState) -> anyhow::Result<Value> {
-    let client = state
-        .bogor
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("bogor disabled"))?;
-    fetch_with_cache(state, "raw:bg:routes".into(), || client.fetch_routes()).await
-}
-
-async fn fetch_bogor_raw_stops(state: &AppState) -> anyhow::Result<Value> {
-    let client = state
-        .bogor
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("bogor disabled"))?;
-    fetch_with_cache(state, "raw:bg:stops".into(), || client.fetch_stops()).await
-}
-
-async fn fetch_raw_cached(state: &AppState, endpoint: &str, pref: &str) -> anyhow::Result<Value> {
-    if pref == "68" && state.bogor.is_some() {
-        if endpoint == "getCorridor" {
-            let raw = fetch_bogor_raw_routes(state).await?;
-            return Ok(temanbus::routes_to_corridors(&raw, pref));
-        }
-        if endpoint == "getRoutes" {
-            return fetch_bogor_raw_stops(state).await;
-        }
-    }
-    if pref == "61" && matches!(endpoint, "getCorridor" | "getRoutes") {
-        return fetch_with_cache(state, format!("raw:{endpoint}:61"), || {
-            fetch_da_merged_raw(state, endpoint)
-        })
-        .await;
-    }
-    if pref == "13" && matches!(endpoint, "getCorridor" | "getRoutes") {
-        return fetch_with_cache(state, format!("raw:{endpoint}:13"), || {
-            fetch_bg_merged_raw(state, endpoint)
-        })
-        .await;
-    }
-    if let Some(bts_id) = temanbus::bts_id_for_pref(pref) {
-        if matches!(pref, "60" | "59") {
-            if endpoint == "getCorridor" {
-                let (tb_res, jtg_res) = tokio::join!(
-                    fetch_temanbus_raw_routes(state, bts_id, pref),
-                    fetch_with_cache(state, "raw:getCorridor:3".into(), || {
-                        fetch_gps_raw(state, "getCorridor", "3")
-                    }),
-                );
-                let mut base = temanbus::routes_to_corridors(&tb_res?, pref);
-                match jtg_res {
-                    Ok(jtg) => merge_jateng_corridors(&mut base, &jtg, pref),
-                    Err(e) => tracing::warn!(%pref, %endpoint, "failed to merge Trans Jateng: {e:#}"),
-                }
-                return Ok(base);
-            }
-            if endpoint == "getRoutes" {
-                let (tb_res, jtg_res) = tokio::join!(
-                    fetch_temanbus_raw_stops(state, bts_id, pref),
-                    fetch_with_cache(state, "raw:getRoutes:3".into(), || {
-                        fetch_gps_raw(state, "getRoutes", "3")
-                    }),
-                );
-                let mut base = tb_res?;
-                match jtg_res {
-                    Ok(jtg) => merge_jateng_stops(&mut base, &jtg, pref),
-                    Err(e) => tracing::warn!(%pref, %endpoint, "failed to merge Trans Jateng: {e:#}"),
-                }
-                return Ok(base);
-            }
-        }
-        if endpoint == "getCorridor" {
-            let raw = fetch_temanbus_raw_routes(state, bts_id, pref).await?;
-            return Ok(temanbus::routes_to_corridors(&raw, pref));
-        }
-        if endpoint == "getRoutes" {
-            return fetch_temanbus_raw_stops(state, bts_id, pref).await;
-        }
-    }
-    fetch_with_cache(state, format!("raw:{endpoint}:{pref}"), || {
-        fetch_with_pref(state, endpoint, pref)
-    })
-    .await
-}
-
-async fn fetch_corridors_merged(state: &AppState, pref: &str) -> anyhow::Result<Value> {
-    if pref == jakarta::JAKARTA_PREF {
-        return Ok(serde_json::json!({ "status": 1, "message": "Success", "data": [] }));
-    }
-    let mut val = fetch_raw_cached(state, "getCorridor", pref).await?;
-    let data = state.admin_store.snapshot().await;
-    apply_corridor_overrides(&mut val, &data, pref);
-    Ok(val)
-}
-
-async fn fetch_routes_merged(state: &AppState, pref: &str) -> anyhow::Result<Value> {
-    if pref == jakarta::JAKARTA_PREF {
-        return Ok(serde_json::json!({ "status": 1, "message": "Success", "data": [] }));
-    }
-    let mut val = fetch_raw_cached(state, "getRoutes", pref).await?;
-    let data = state.admin_store.snapshot().await;
-    apply_stop_overrides(&mut val, &data, pref);
-    Ok(val)
 }
 
 #[derive(Deserialize)]
@@ -1274,11 +808,13 @@ async fn get_corridors(
         return resp;
     }
     let pref = resolve_pref(q.pref.as_deref(), &state.default_pref).to_string();
-    let key = format!("corridors:{pref}");
-    serve_cached(state, key, move |st| async move {
-        fetch_corridors_merged(&st, &pref).await
-    })
-    .await
+    if pref == jakarta::JAKARTA_PREF {
+        return no_store_json(
+            StatusCode::OK,
+            serde_json::json!({ "status": 1, "message": "Success", "data": [] }),
+        );
+    }
+    city_paused_response()
 }
 
 async fn get_routes(
@@ -1291,11 +827,13 @@ async fn get_routes(
         return resp;
     }
     let pref = resolve_pref(q.pref.as_deref(), &state.default_pref).to_string();
-    let key = format!("routes:{pref}");
-    serve_cached(state, key, move |st| async move {
-        fetch_routes_merged(&st, &pref).await
-    })
-    .await
+    if pref == jakarta::JAKARTA_PREF {
+        return no_store_json(
+            StatusCode::OK,
+            serde_json::json!({ "status": 1, "message": "Success", "data": [] }),
+        );
+    }
+    city_paused_response()
 }
 
 #[derive(Deserialize)]
@@ -1322,747 +860,8 @@ async fn get_route_corridor(
             serde_json::json!({ "error": "invalid corridor query" }),
         );
     }
-    let pref = resolve_pref(q.pref.as_deref(), &state.default_pref).to_string();
-    let key = format!("route-corridor:{pref}:{}:{}:{}", kor, q.origin, q.toward);
-    serve_cached(state, key, move |st| async move {
-        fetch_route_corridor(&st, &q, &pref).await
-    })
-    .await
-}
-
-fn encode_form_component(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => {
-                out.push(b as char);
-            }
-            b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
-async fn fetch_route_corridor_upstream(
-    state: &AppState,
-    pref: &str,
-    kor: &str,
-    origin: &str,
-    toward: &str,
-) -> anyhow::Result<Value> {
-    if pref == "68" && state.bogor.is_some() {
-        let (routes, stops) = tokio::try_join!(
-            fetch_bogor_raw_routes(state),
-            fetch_bogor_raw_stops(state),
-        )?;
-        return Ok(temanbus::route_corridor_stops(&routes, &stops, kor, origin, toward));
-    }
-    if pref == "15" {
-        if let Some(client) = state.bali.as_ref() {
-            let upstream_pref = match fetch_raw_cached(state, "getCorridor", "15").await {
-                Ok(raw_corridors) => bali::bali_upstream_pref_for_kor(&raw_corridors, kor),
-                Err(_) => "15".to_string(),
-            };
-            return client
-                .fetch_route_corridor(kor, origin, toward, &upstream_pref)
-                .await;
-        }
-    }
-    if pref == "61" {
-        let kor_up = kor.trim().to_ascii_uppercase();
-        if let Some(raw_kor) = kor_up.strip_prefix("BJM-") {
-            let mut parsed =
-                fetch_brt_route_corridor(state, "7", raw_kor, origin, toward).await?;
-            rewrite_leg_stops_tagged(&mut parsed, "61", "7", "bjm", Some("BJM"));
-            return Ok(parsed);
-        }
-        if let Some(raw_kor) = kor_up.strip_prefix("BJB-") {
-            let mut parsed =
-                fetch_brt_route_corridor(state, "10", raw_kor, origin, toward).await?;
-            rewrite_leg_stops_tagged(&mut parsed, "61", "10", "bjb", Some("BJB"));
-            return Ok(parsed);
-        }
-        let raw_kor = kor_up.strip_prefix("BKL-").unwrap_or(&kor_up);
-        let (routes, stops) = tokio::try_join!(
-            fetch_temanbus_raw_routes(state, "27", "61"),
-            fetch_temanbus_raw_stops(state, "27", "61"),
-        )?;
-        let mut parsed = temanbus::route_corridor_stops(&routes, &stops, raw_kor, origin, toward);
-        rewrite_leg_stops_tagged(&mut parsed, "61", "61", "bkl", Some("BKL"));
-        return Ok(parsed);
-    }
-    if pref == "13" && state.temanbus.is_some() {
-        if let Ok(tm_routes) = fetch_temanbus_raw_routes(state, "44", "64").await {
-            let tm_corridors = temanbus::routes_to_corridors(&tm_routes, "64");
-            let target = norm_code(kor);
-            let is_tm = tm_corridors
-                .get("data")
-                .and_then(Value::as_array)
-                .is_some_and(|rows| rows.iter().any(|r| norm_code(jtm_corridor_code(r)) == target));
-            if is_tm {
-                let stops = fetch_temanbus_raw_stops(state, "44", "64").await?;
-                let mut parsed = temanbus::route_corridor_stops(&tm_routes, &stops, kor, origin, toward);
-                rewrite_leg_stops_tagged(&mut parsed, "13", "64", "tm", None);
-                return Ok(parsed);
-            }
-        }
-    }
-    if matches!(pref, "0" | "60" | "59") && socket_bridge::is_jateng_mirrored_for_pref(pref, kor) {
-        let mut parsed = fetch_brt_route_corridor(state, "3", kor, origin, toward).await?;
-        rewrite_mirrored_jateng_leg_stops(&mut parsed, pref);
-        return Ok(parsed);
-    }
-    if let Some(bts_id) = temanbus::bts_id_for_pref(pref) {
-        let (routes, stops) = tokio::try_join!(
-            fetch_temanbus_raw_routes(state, bts_id, pref),
-            fetch_temanbus_raw_stops(state, bts_id, pref),
-        )?;
-        return Ok(temanbus::route_corridor_stops(&routes, &stops, kor, origin, toward));
-    }
-    let upstream_pref = if pref == "3501" && socket_bridge::is_sby_mirrored_jtm_kor(kor) {
-        "5"
-    } else {
-        pref
-    };
-    let mut parsed = fetch_brt_route_corridor(state, upstream_pref, kor, origin, toward).await?;
-    if pref == "3501" && upstream_pref == "5" {
-        rewrite_mirrored_jtm_leg_stops(&mut parsed);
-    }
-    Ok(parsed)
-}
-
-async fn fetch_brt_route_corridor(
-    state: &AppState,
-    upstream_pref: &str,
-    kor: &str,
-    origin: &str,
-    toward: &str,
-) -> anyhow::Result<Value> {
-    let token = get_gps_token(state).await?;
-    let form = format!(
-        "pref={}&kor={}&toward={}&origin={}",
-        encode_form_component(upstream_pref),
-        encode_form_component(kor),
-        encode_form_component(toward),
-        encode_form_component(origin),
-    );
-    let body = state.gps_key.encrypt_to_b64(&form);
-    let resp = state
-        .http
-        .post(format!("{}getRouteCorridor", state.gps_api_base))
-        .bearer_auth(token)
-        .header("Content-Type", "text/plain")
-        .body(body)
-        .send()
-        .await?;
-    let status = resp.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        invalidate_gps_token(state).await;
-        anyhow::bail!("upstream auth status {status}");
-    }
-    if !status.is_success() {
-        anyhow::bail!("upstream status {status}");
-    }
-    Ok(resp.json::<Value>().await?)
-}
-
-async fn fetch_route_corridor(
-    state: &AppState,
-    q: &RouteCorridorQuery,
-    pref: &str,
-) -> anyhow::Result<Value> {
-    let data = state.admin_store.snapshot().await;
-    let raw_corridors = fetch_raw_cached(state, "getCorridor", pref).await.ok();
-    let raw_rows: &[Value] = raw_corridors
-        .as_ref()
-        .and_then(|v| v.get("data"))
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let (upstream_kor, up_origin, up_toward, dir) =
-        resolve_upstream_leg_endpoints_with_dir(raw_rows, &data, pref, &q.kor, &q.origin, &q.toward);
-    let mut parsed =
-        fetch_route_corridor_upstream(state, pref, &upstream_kor, &up_origin, &up_toward).await?;
-    let raw_stops_val = fetch_raw_cached(state, "getRoutes", pref).await.ok();
-    let raw_stop_rows: &[Value] = raw_stops_val
-        .as_ref()
-        .and_then(|v| v.get("data"))
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    apply_leg_stop_overrides_full(
-        &mut parsed,
-        &data,
-        pref,
-        &q.kor,
-        dir,
-        &q.toward,
-        raw_stop_rows,
-    );
-    Ok(parsed)
-}
-
-pub(crate) async fn fetch_route_corridor_raw(
-    state: &AppState,
-    q: &RouteCorridorQuery,
-    pref: &str,
-) -> anyhow::Result<Value> {
-    fetch_route_corridor_upstream(state, pref, &q.kor, &q.origin, &q.toward).await
-}
-
-fn jtm_corridor_code(row: &Value) -> &str {
-    ["kor", "kode", "corridor", "route_code", "id"]
-        .into_iter()
-        .find_map(|k| row.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
-        .unwrap_or("")
-}
-
-fn filter_mirrored_in_koridor(obj: &mut serde_json::Map<String, Value>, pred: impl Fn(&str) -> bool) {
-    let raw_in = obj
-        .get("in_koridor")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let raw_colors = obj
-        .get("color_koridor")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let colors: Vec<&str> = raw_colors.split('|').collect();
-    let mut kept_kors = Vec::new();
-    let mut kept_colors = Vec::new();
-    for (idx, code) in raw_in.split('|').enumerate() {
-        let trimmed = code.trim();
-        if pred(trimmed) {
-            kept_kors.push(trimmed.to_ascii_uppercase());
-            if let Some(col) = colors.get(idx) {
-                let col_trimmed = col.trim();
-                if !col_trimmed.is_empty() {
-                    kept_colors.push(col_trimmed.to_string());
-                }
-            }
-        }
-    }
-    if kept_kors.is_empty() {
-        if let Some(kor) = obj.get("kor").and_then(Value::as_str).map(str::trim) {
-            if pred(kor) {
-                kept_kors.push(kor.to_ascii_uppercase());
-            }
-        }
-    }
-    if !kept_kors.is_empty() {
-        obj.insert("in_koridor".into(), Value::String(kept_kors.join("|")));
-    } else if obj.contains_key("in_koridor") {
-        obj.insert("in_koridor".into(), Value::String(String::new()));
-    }
-    if obj.contains_key("color_koridor") {
-        obj.insert("color_koridor".into(), Value::String(kept_colors.join("|")));
-    }
-}
-
-fn prefix_mirrored_sh_id(obj: &mut serde_json::Map<String, Value>, prefix: &str) {
-    let full_prefix = format!("{prefix}:");
-    if let Some(sh_id) = obj.get("sh_id").and_then(Value::as_str).map(str::trim) {
-        if !sh_id.is_empty() && !sh_id.starts_with(&full_prefix) {
-            obj.insert("sh_id".into(), Value::String(format!("{prefix}:{sh_id}")));
-        }
-    }
-}
-
-fn normalize_mirrored_stop(
-    row: &Value,
-    target_pref: &str,
-    source_pref: &str,
-    sh_prefix: &str,
-    pred: impl Fn(&str) -> bool,
-) -> Option<Value> {
-    let mut obj = row.as_object()?.clone();
-    let kor_is_mirrored = obj
-        .get("kor")
-        .and_then(Value::as_str)
-        .is_some_and(&pred);
-    let has_mirrored_in_kor = obj
-        .get("in_koridor")
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.split('|').any(&pred));
-    if !kor_is_mirrored && !has_mirrored_in_kor {
-        return None;
-    }
-    obj.insert("pref".into(), Value::String(target_pref.to_string()));
-    obj.insert("source_pref".into(), Value::String(source_pref.to_string()));
-    prefix_mirrored_sh_id(&mut obj, sh_prefix);
-    filter_mirrored_in_koridor(&mut obj, &pred);
-    if !kor_is_mirrored {
-        if let Some(first) = obj
-            .get("in_koridor")
-            .and_then(Value::as_str)
-            .and_then(|s| s.split('|').next())
-            .filter(|s| !s.is_empty())
-        {
-            obj.insert("kor".into(), Value::String(first.to_string()));
-        }
-    }
-    Some(Value::Object(obj))
-}
-
-fn merge_mirrored_corridors(
-    target: &mut Value,
-    extra: &Value,
-    target_pref: &str,
-    source_pref: &str,
-    pred: impl Fn(&str) -> bool,
-) {
-    let Some(target_rows) = target.get_mut("data").and_then(Value::as_array_mut) else {
-        return;
-    };
-    let Some(extra_rows) = extra.get("data").and_then(Value::as_array) else {
-        return;
-    };
-    let mut seen: HashSet<String> = target_rows
-        .iter()
-        .map(|row| norm_code(jtm_corridor_code(row)))
-        .filter(|c| !c.is_empty())
-        .collect();
-    for row in extra_rows {
-        let code = jtm_corridor_code(row);
-        if !pred(code) {
-            continue;
-        }
-        let norm = norm_code(code);
-        if !seen.insert(norm) {
-            continue;
-        }
-        if let Some(mut obj) = row.as_object().cloned() {
-            obj.insert("pref".into(), Value::String(target_pref.to_string()));
-            obj.insert("source_pref".into(), Value::String(source_pref.to_string()));
-            target_rows.push(Value::Object(obj));
-        }
-    }
-}
-
-fn merge_mirrored_stops(
-    target: &mut Value,
-    extra: &Value,
-    target_pref: &str,
-    source_pref: &str,
-    sh_prefix: &str,
-    pred: impl Fn(&str) -> bool,
-) {
-    let Some(target_rows) = target.get_mut("data").and_then(Value::as_array_mut) else {
-        return;
-    };
-    let Some(extra_rows) = extra.get("data").and_then(Value::as_array) else {
-        return;
-    };
-    for row in extra_rows {
-        if let Some(normalized) =
-            normalize_mirrored_stop(row, target_pref, source_pref, sh_prefix, &pred)
-        {
-            target_rows.push(normalized);
-        }
-    }
-}
-
-fn rewrite_mirrored_leg_stops(
-    payload: &mut Value,
-    target_pref: &str,
-    source_pref: &str,
-    sh_prefix: &str,
-    pred: impl Fn(&str) -> bool,
-) {
-    let Some(rows) = payload.get_mut("data").and_then(Value::as_array_mut) else {
-        return;
-    };
-    for row in rows {
-        if let Some(obj) = row.as_object_mut() {
-            obj.insert("pref".into(), Value::String(target_pref.to_string()));
-            obj.insert("source_pref".into(), Value::String(source_pref.to_string()));
-            prefix_mirrored_sh_id(obj, sh_prefix);
-            filter_mirrored_in_koridor(obj, &pred);
-        }
-    }
-}
-
-fn merge_sby_jtm_corridors(sby: &mut Value, jtm: &Value) {
-    merge_mirrored_corridors(sby, jtm, "3501", "5", socket_bridge::is_sby_mirrored_jtm_kor);
-}
-
-fn merge_sby_jtm_stops(sby: &mut Value, jtm: &Value) {
-    merge_mirrored_stops(sby, jtm, "3501", "5", "jtm", socket_bridge::is_sby_mirrored_jtm_kor);
-}
-
-fn rewrite_mirrored_jtm_leg_stops(payload: &mut Value) {
-    rewrite_mirrored_leg_stops(payload, "3501", "5", "jtm", socket_bridge::is_sby_mirrored_jtm_kor);
-}
-
-fn merge_jateng_corridors(city: &mut Value, jtg: &Value, target_pref: &str) {
-    merge_mirrored_corridors(city, jtg, target_pref, "3", |code| {
-        socket_bridge::is_jateng_mirrored_for_pref(target_pref, code)
-    });
-}
-
-fn merge_jateng_stops(city: &mut Value, jtg: &Value, target_pref: &str) {
-    merge_mirrored_stops(city, jtg, target_pref, "3", "jtg", |code| {
-        socket_bridge::is_jateng_mirrored_for_pref(target_pref, code)
-    });
-}
-
-fn rewrite_mirrored_jateng_leg_stops(payload: &mut Value, target_pref: &str) {
-    rewrite_mirrored_leg_stops(payload, target_pref, "3", "jtg", |code| {
-        socket_bridge::is_jateng_mirrored_for_pref(target_pref, code)
-    });
-}
-
-fn prefix_pipe_codes(raw: &str, prefix: &str) -> String {
-    let needle = format!("{}-", prefix.to_ascii_uppercase());
-    raw.split('|')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            let up = s.to_ascii_uppercase();
-            if up.starts_with(&needle) {
-                up
-            } else {
-                format!("{prefix}-{up}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("|")
-}
-
-fn prefix_obj_sh_id(obj: &mut serde_json::Map<String, Value>, sh_prefix: &str) {
-    let needle = format!("{sh_prefix}:");
-    if let Some(sh_id) = obj.get("sh_id").and_then(Value::as_str).map(str::trim) {
-        if !sh_id.is_empty() && !sh_id.starts_with(&needle) {
-            obj.insert("sh_id".into(), Value::String(format!("{sh_prefix}:{sh_id}")));
-        }
-    }
-}
-
-fn tag_corridor_rows(
-    payload: &Value,
-    target_pref: &str,
-    source_pref: &str,
-    kor_prefix: Option<&str>,
-) -> Vec<Value> {
-    let rows = payload
-        .get("data")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let Some(mut obj) = row.as_object().cloned() else {
-            continue;
-        };
-        obj.insert("pref".into(), Value::String(target_pref.into()));
-        obj.insert("source_pref".into(), Value::String(source_pref.into()));
-        if let Some(prefix) = kor_prefix {
-            let code = jtm_corridor_code(row).to_ascii_uppercase();
-            if !code.is_empty() {
-                let needle = format!("{}-", prefix.to_ascii_uppercase());
-                let tagged = if code.starts_with(&needle) {
-                    code.clone()
-                } else {
-                    format!("{prefix}-{code}")
-                };
-                obj.insert("source_kor".into(), Value::String(tagged));
-            }
-        }
-        out.push(Value::Object(obj));
-    }
-    out
-}
-
-fn tag_stop_row_obj(
-    obj: &mut serde_json::Map<String, Value>,
-    target_pref: &str,
-    source_pref: &str,
-    sh_prefix: &str,
-    kor_prefix: Option<&str>,
-) {
-    obj.insert("pref".into(), Value::String(target_pref.into()));
-    obj.insert("source_pref".into(), Value::String(source_pref.into()));
-    prefix_obj_sh_id(obj, sh_prefix);
-    if let Some(prefix) = kor_prefix {
-        if let Some(kor) = obj.get("kor").and_then(Value::as_str).map(str::trim) {
-            if !kor.is_empty() {
-                obj.insert("kor".into(), Value::String(prefix_pipe_codes(kor, prefix)));
-            }
-        }
-        if let Some(in_kor) = obj.get("in_koridor").and_then(Value::as_str).map(str::trim) {
-            if !in_kor.is_empty() {
-                obj.insert(
-                    "in_koridor".into(),
-                    Value::String(prefix_pipe_codes(in_kor, prefix)),
-                );
-            }
-        }
-    }
-}
-
-fn tag_stop_rows(
-    payload: &Value,
-    target_pref: &str,
-    source_pref: &str,
-    sh_prefix: &str,
-    kor_prefix: Option<&str>,
-) -> Vec<Value> {
-    let rows = payload
-        .get("data")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        if let Some(mut obj) = row.as_object().cloned() {
-            tag_stop_row_obj(&mut obj, target_pref, source_pref, sh_prefix, kor_prefix);
-            out.push(Value::Object(obj));
-        }
-    }
-    out
-}
-
-fn rewrite_leg_stops_tagged(
-    payload: &mut Value,
-    target_pref: &str,
-    source_pref: &str,
-    sh_prefix: &str,
-    kor_prefix: Option<&str>,
-) {
-    let Some(rows) = payload.get_mut("data").and_then(Value::as_array_mut) else {
-        return;
-    };
-    for row in rows {
-        if let Some(obj) = row.as_object_mut() {
-            tag_stop_row_obj(obj, target_pref, source_pref, sh_prefix, kor_prefix);
-        }
-    }
-}
-
-fn merge_da_corridors_and_stops(
-    endpoint: &str,
-    bkl: Option<Value>,
-    bjm: Option<Value>,
-    bjb: Option<Value>,
-) -> Value {
-    let mut merged = Vec::new();
-    for (src_pref, sh_prefix, kor_prefix, val) in [
-        ("61", "bkl", "BKL", bkl),
-        ("7", "bjm", "BJM", bjm),
-        ("10", "bjb", "BJB", bjb),
-    ] {
-        let Some(payload) = val else { continue };
-        if endpoint == "getCorridor" {
-            merged.extend(tag_corridor_rows(&payload, "61", src_pref, Some(kor_prefix)));
-        } else {
-            merged.extend(tag_stop_rows(&payload, "61", src_pref, sh_prefix, Some(kor_prefix)));
-        }
-    }
-    serde_json::json!({ "status": 1, "message": "Success", "data": merged })
-}
-
-fn merge_bg_corridors_and_stops(
-    endpoint: &str,
-    feeder: Option<Value>,
-    trans_musi: Option<Value>,
-) -> Value {
-    let mut merged = Vec::new();
-    if endpoint == "getCorridor" {
-        let mut seen = HashSet::new();
-        for (src_pref, payload_opt) in [("64", trans_musi), ("13", feeder)] {
-            let Some(payload) = payload_opt else { continue };
-            for row in tag_corridor_rows(&payload, "13", src_pref, None) {
-                let code = norm_code(jtm_corridor_code(&row));
-                if !code.is_empty() && seen.insert(code) {
-                    merged.push(row);
-                }
-            }
-        }
-    } else {
-        if let Some(f) = feeder {
-            if let Some(rows) = f.get("data").and_then(Value::as_array) {
-                merged.extend(rows.iter().cloned());
-            }
-        }
-        if let Some(tm) = trans_musi {
-            merged.extend(tag_stop_rows(&tm, "13", "64", "tm", None));
-        }
-    }
-    serde_json::json!({ "status": 1, "message": "Success", "data": merged })
-}
-
-async fn fetch_da_merged_raw(state: &AppState, endpoint: &str) -> anyhow::Result<Value> {
-    let bkl_fut = async {
-        if state.temanbus.is_none() {
-            return Ok(None);
-        }
-        if endpoint == "getCorridor" {
-            fetch_temanbus_raw_routes(state, "27", "61")
-                .await
-                .map(|raw| Some(temanbus::routes_to_corridors(&raw, "61")))
-        } else {
-            fetch_temanbus_raw_stops(state, "27", "61").await.map(Some)
-        }
-    };
-    let bjm_fut = fetch_with_cache(state, format!("raw:{endpoint}:7"), || {
-        fetch_gps_raw(state, endpoint, "7")
-    });
-    let bjb_fut = fetch_with_cache(state, format!("raw:{endpoint}:10"), || {
-        fetch_gps_raw(state, endpoint, "10")
-    });
-    let (bkl_res, bjm_res, bjb_res) = tokio::join!(bkl_fut, bjm_fut, bjb_fut);
-    let bkl = match bkl_res {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::warn!(%endpoint, "DA BKL upstream failed: {e:#}");
-            None
-        }
-    };
-    let bjm = match bjm_res {
-        Ok(v) => Some(v),
-        Err(e) => {
-            tracing::warn!(%endpoint, "DA BJM upstream failed: {e:#}");
-            None
-        }
-    };
-    let bjb = match bjb_res {
-        Ok(v) => Some(v),
-        Err(e) => {
-            tracing::warn!(%endpoint, "DA BJB upstream failed: {e:#}");
-            None
-        }
-    };
-    if bkl.is_none() && bjm.is_none() && bjb.is_none() {
-        anyhow::bail!("all DA upstreams failed for {endpoint}");
-    }
-    Ok(merge_da_corridors_and_stops(endpoint, bkl, bjm, bjb))
-}
-
-async fn fetch_bg_merged_raw(state: &AppState, endpoint: &str) -> anyhow::Result<Value> {
-    let feeder_fut = fetch_with_cache(state, format!("raw:{endpoint}:13:brt"), || {
-        fetch_gps_raw(state, endpoint, "13")
-    });
-    let tm_fut = async {
-        if state.temanbus.is_none() {
-            return Ok(None);
-        }
-        if endpoint == "getCorridor" {
-            fetch_temanbus_raw_routes(state, "44", "64")
-                .await
-                .map(|raw| Some(temanbus::routes_to_corridors(&raw, "64")))
-        } else {
-            fetch_temanbus_raw_stops(state, "44", "64").await.map(Some)
-        }
-    };
-    let (feeder_res, tm_res) = tokio::join!(feeder_fut, tm_fut);
-    let feeder = match feeder_res {
-        Ok(v) => Some(v),
-        Err(e) => {
-            tracing::warn!(%endpoint, "BG feeder upstream failed: {e:#}");
-            None
-        }
-    };
-    let trans_musi = match tm_res {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::warn!(%endpoint, "BG trans-musi upstream failed: {e:#}");
-            None
-        }
-    };
-    if feeder.is_none() && trans_musi.is_none() {
-        anyhow::bail!("all BG upstreams failed for {endpoint}");
-    }
-    Ok(merge_bg_corridors_and_stops(endpoint, feeder, trans_musi))
-}
-
-async fn fetch_gps_raw(state: &AppState, endpoint: &str, pref: &str) -> anyhow::Result<Value> {
-    let token = get_gps_token(state).await?;
-    let body = state
-        .gps_key
-        .encrypt_to_b64(&format!("pref={}", encode_form_component(pref)));
-    let resp = state
-        .http
-        .post(format!("{}{}", state.gps_api_base, endpoint))
-        .bearer_auth(token)
-        .header("Content-Type", "text/plain")
-        .body(body)
-        .send()
-        .await?;
-    let status = resp.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        invalidate_gps_token(state).await;
-        anyhow::bail!("upstream auth status {status}");
-    }
-    if !status.is_success() {
-        anyhow::bail!("upstream status {status}");
-    }
-    Ok(resp.json::<Value>().await?)
-}
-
-pub(crate) async fn fetch_with_pref(state: &AppState, endpoint: &str, pref: &str) -> anyhow::Result<Value> {
-    if pref == "15" {
-        if let Some(client) = state.bali.as_ref() {
-            if endpoint == "getCorridor" {
-                return client.fetch_corridors().await;
-            }
-            if endpoint == "getRoutes" {
-                return client.fetch_stops().await;
-            }
-        }
-    }
-    if pref == "3501" && matches!(endpoint, "getCorridor" | "getRoutes") {
-        let (sby_res, jtm_res) = tokio::join!(
-            fetch_gps_raw(state, endpoint, "3501"),
-            fetch_with_cache(state, format!("raw:{endpoint}:5"), || {
-                fetch_gps_raw(state, endpoint, "5")
-            }),
-        );
-        let mut sby = sby_res?;
-        match jtm_res {
-            Ok(jtm) => {
-                if endpoint == "getCorridor" {
-                    merge_sby_jtm_corridors(&mut sby, &jtm);
-                } else {
-                    merge_sby_jtm_stops(&mut sby, &jtm);
-                }
-            }
-            Err(e) => {
-                tracing::warn!(%endpoint, "failed to merge JTM1/2/5 into Surabaya: {e:#}");
-            }
-        }
-        return Ok(sby);
-    }
-    if pref == "0" && matches!(endpoint, "getCorridor" | "getRoutes") {
-        let (smg_res, jtg_res) = tokio::join!(
-            fetch_gps_raw(state, endpoint, "0"),
-            fetch_with_cache(state, format!("raw:{endpoint}:3"), || {
-                fetch_gps_raw(state, endpoint, "3")
-            }),
-        );
-        let mut smg = smg_res?;
-        match jtg_res {
-            Ok(jtg) => {
-                if endpoint == "getCorridor" {
-                    merge_jateng_corridors(&mut smg, &jtg, "0");
-                } else {
-                    merge_jateng_stops(&mut smg, &jtg, "0");
-                }
-            }
-            Err(e) => {
-                tracing::warn!(%endpoint, "failed to merge Trans Jateng into Semarang: {e:#}");
-            }
-        }
-        return Ok(smg);
-    }
-    if pref == "13" && matches!(endpoint, "getCorridor" | "getRoutes") {
-        return fetch_bg_merged_raw(state, endpoint).await;
-    }
-    if pref == "61" && matches!(endpoint, "getCorridor" | "getRoutes") {
-        return fetch_da_merged_raw(state, endpoint).await;
-    }
-    fetch_gps_raw(state, endpoint, pref).await
+    let _pref = resolve_pref(q.pref.as_deref(), &state.default_pref);
+    city_paused_response()
 }
 
 fn find_env_file(initial: Option<&FsPath>) -> Option<PathBuf> {
@@ -2518,33 +1317,12 @@ async fn admin_state(
         return resp;
     }
     let pref = resolve_pref(q.pref.as_deref(), &state.default_pref).to_string();
-    let (raw_corridors, raw_stops, overrides, menu_links) = if pref == jakarta::JAKARTA_PREF {
-        let (overrides, menu_links) = tokio::join!(
-            state.admin_store.city_overrides(&pref),
-            state.admin_store.menu_links(),
-        );
-        (
-            Ok(serde_json::json!({ "data": [] })),
-            Ok(serde_json::json!({ "data": [] })),
-            overrides,
-            menu_links,
-        )
-    } else {
-        tokio::join!(
-            fetch_raw_cached(&state, "getCorridor", &pref),
-            fetch_raw_cached(&state, "getRoutes", &pref),
-            state.admin_store.city_overrides(&pref),
-            state.admin_store.menu_links(),
-        )
-    };
-    let upstream_corridors = raw_corridors
-        .ok()
-        .and_then(|v| v.get("data").cloned())
-        .unwrap_or_else(|| Value::Array(vec![]));
-    let upstream_stops = raw_stops
-        .ok()
-        .and_then(|v| v.get("data").cloned())
-        .unwrap_or_else(|| Value::Array(vec![]));
+    let (overrides, menu_links) = tokio::join!(
+        state.admin_store.city_overrides(&pref),
+        state.admin_store.menu_links(),
+    );
+    let upstream_corridors = Value::Array(vec![]);
+    let upstream_stops = Value::Array(vec![]);
     no_store_json(
         StatusCode::OK,
         serde_json::json!({
@@ -2577,6 +1355,7 @@ async fn get_site_config(
         serde_json::json!({
             "ok": true,
             "pref": pref,
+            "jakarta_only": state.jakarta_only,
             "menu_links": menu_links,
             "welcome_popup": welcome_popup,
         }),
@@ -3134,14 +1913,11 @@ async fn admin_reset_city(
 #[cfg(test)]
 mod tests {
     use super::{
-        cache_insert, client_ip_key, extract_session_token, is_fresh, is_https_request, is_stale,
-        merge_bg_corridors_and_stops, merge_da_corridors_and_stops, merge_jateng_corridors,
-        merge_jateng_stops, merge_sby_jtm_corridors, merge_sby_jtm_stops, normalize_ip_key,
+        cache_insert, client_ip_key, extract_session_token, is_https_request, normalize_ip_key,
         parse_admin_accounts_from_map, parse_cors_origins, parse_env_file,
-        parse_explicit_cors_origins, resolve_pref, rewrite_leg_stops_tagged,
-        rewrite_mirrored_jateng_leg_stops, rewrite_mirrored_jtm_leg_stops, AdminRateLimiter,
-        AdminSessionManager, CachedEntry, ADMIN_LIMITER_MAX_KEYS, ADMIN_MAX_FAILS,
-        CACHE_FRESH_TTL, CACHE_STALE_TTL, MAX_CACHE_ENTRIES,
+        parse_explicit_cors_origins, resolve_pref, AdminRateLimiter, AdminSessionManager,
+        CachedEntry, ADMIN_LIMITER_MAX_KEYS, ADMIN_MAX_FAILS, CACHE_FRESH_TTL, CACHE_STALE_TTL,
+        MAX_CACHE_ENTRIES,
     };
     use axum::body::Bytes;
     use axum::http::{header, HeaderMap, HeaderValue};
@@ -3163,12 +1939,8 @@ mod tests {
 
     #[test]
     fn cache_freshness_windows() {
-        assert!(is_fresh(Duration::from_secs(0)));
-        assert!(is_fresh(CACHE_FRESH_TTL - Duration::from_secs(1)));
-        assert!(!is_fresh(CACHE_FRESH_TTL));
-        assert!(is_stale(CACHE_FRESH_TTL));
-        assert!(is_stale(CACHE_STALE_TTL - Duration::from_secs(1)));
-        assert!(!is_stale(CACHE_STALE_TTL));
+        assert_eq!(CACHE_FRESH_TTL, Duration::from_secs(15 * 60));
+        assert_eq!(CACHE_STALE_TTL, Duration::from_secs(60 * 60));
     }
 
     #[test]
@@ -3335,176 +2107,17 @@ mod tests {
     }
 
     #[test]
-    fn merges_jtm1_2_5_corridors_stops_and_legs_into_surabaya() {
-        let mut sby_cor = serde_json::json!({
-            "data": [{ "id": "1", "kor": "R1", "pref": "3501" }]
-        });
-        let jtm_cor = serde_json::json!({
-            "data": [
-                { "id": "323", "kor": "JTM1", "pref": "5" },
-                { "id": "245", "kor": "JTML1", "pref": "5" },
-                { "id": "188", "kor": "JTM2", "pref": "5" },
-                { "id": "999", "kor": "JTM3", "pref": "5" },
-                { "id": "273", "kor": "JTM5", "pref": "5" },
-                { "id": "888", "kor": "MLG1", "pref": "5" }
-            ]
-        });
-        merge_sby_jtm_corridors(&mut sby_cor, &jtm_cor);
-        let rows = sby_cor["data"].as_array().unwrap();
-        let codes: Vec<&str> = rows.iter().map(|r| r["kor"].as_str().unwrap()).collect();
-        assert_eq!(codes, vec!["R1", "JTM1", "JTML1", "JTM2", "JTM5"]);
-        assert_eq!(rows[1]["pref"], "3501");
-        assert_eq!(rows[1]["source_pref"], "5");
-
-        let mut sby_stops = serde_json::json!({
-            "data": [{ "sh_id": "0040417", "sh_name": "Halte Darma Mulya B", "kor": "FD4", "pref": "3501" }]
-        });
-        let jtm_stops = serde_json::json!({
-            "data": [
-                {
-                    "sh_id": "0040417",
-                    "sh_name": "Rambu Pogot",
-                    "kor": "JTM1",
-                    "in_koridor": "JTM1|JTM3|JTM6|JTML1|JTML4",
-                    "color_koridor": "#36780a|#e65100|#e8a3c2|#870f87|#e147c5",
-                    "pref": "5"
-                },
-                {
-                    "sh_id": "0009001",
-                    "sh_name": "Halte Mojokerto",
-                    "kor": "JTM3",
-                    "in_koridor": "JTM3",
-                    "color_koridor": "#e65100",
-                    "pref": "5"
-                }
-            ]
-        });
-        merge_sby_jtm_stops(&mut sby_stops, &jtm_stops);
-        let stop_rows = sby_stops["data"].as_array().unwrap();
-        assert_eq!(stop_rows.len(), 2);
-        assert_eq!(stop_rows[0]["sh_id"], "0040417");
-        assert_eq!(stop_rows[1]["sh_id"], "jtm:0040417");
-        assert_eq!(stop_rows[1]["pref"], "3501");
-        assert_eq!(stop_rows[1]["source_pref"], "5");
-        assert_eq!(stop_rows[1]["in_koridor"], "JTM1|JTML1");
-        assert_eq!(stop_rows[1]["color_koridor"], "#36780a|#870f87");
-
-        let mut leg = serde_json::json!({
-            "data": [{
-                "sh_id": "0008018",
-                "kor": "JTM1",
-                "in_koridor": "JTM1|JTM6|JTML1",
-                "color_koridor": "#36780a|#e8a3c2|#870f87",
-                "pref": "5"
-            }]
-        });
-        rewrite_mirrored_jtm_leg_stops(&mut leg);
-        assert_eq!(leg["data"][0]["sh_id"], "jtm:0008018");
-        assert_eq!(leg["data"][0]["pref"], "3501");
-        assert_eq!(leg["data"][0]["in_koridor"], "JTM1|JTML1");
-        assert_eq!(leg["data"][0]["color_koridor"], "#36780a|#870f87");
-    }
-
-    #[test]
-    fn merges_da_and_bg_corridors_stops_and_legs() {
-        let da_cor = merge_da_corridors_and_stops(
-            "getCorridor",
-            Some(serde_json::json!({ "data": [{ "id": "1", "kor": "K2", "pref": "61" }] })),
-            Some(serde_json::json!({ "data": [{ "id": "2", "kor": "1", "pref": "7" }] })),
-            Some(serde_json::json!({ "data": [{ "id": "3", "kor": "K2", "pref": "10" }] })),
-        );
-        let da_rows = da_cor["data"].as_array().unwrap();
-        assert_eq!(da_rows.len(), 3);
-        assert_eq!(da_rows[0]["kor"], "K2");
-        assert_eq!(da_rows[0]["source_kor"], "BKL-K2");
-        assert_eq!(da_rows[1]["source_kor"], "BJM-1");
-        assert_eq!(da_rows[2]["kor"], "K2");
-        assert_eq!(da_rows[2]["source_kor"], "BJB-K2");
-
-        let da_stops = merge_da_corridors_and_stops(
-            "getRoutes",
-            Some(serde_json::json!({ "data": [{ "sh_id": "100", "kor": "K2", "in_koridor": "K2|K3" }] })),
-            None,
-            Some(serde_json::json!({ "data": [{ "sh_id": "100", "kor": "K2", "in_koridor": "K2" }] })),
-        );
-        let da_s = da_stops["data"].as_array().unwrap();
-        assert_eq!(da_s[0]["sh_id"], "bkl:100");
-        assert_eq!(da_s[0]["in_koridor"], "BKL-K2|BKL-K3");
-        assert_eq!(da_s[1]["sh_id"], "bjb:100");
-        assert_eq!(da_s[1]["kor"], "BJB-K2");
-
-        let bg_cor = merge_bg_corridors_and_stops(
-            "getCorridor",
-            Some(serde_json::json!({ "data": [{ "id": "1", "kor": "K1F", "pref": "13" }] })),
-            Some(serde_json::json!({ "data": [{ "id": "2", "kor": "K2P", "pref": "64" }] })),
-        );
-        let bg_rows = bg_cor["data"].as_array().unwrap();
-        assert_eq!(bg_rows[0]["kor"], "K2P");
-        assert_eq!(bg_rows[0]["pref"], "13");
-        assert_eq!(bg_rows[0]["source_pref"], "64");
-        assert_eq!(bg_rows[1]["kor"], "K1F");
-
-        let mut leg = serde_json::json!({ "data": [{ "sh_id": "55", "kor": "K2", "in_koridor": "K2" }] });
-        rewrite_leg_stops_tagged(&mut leg, "61", "10", "bjb", Some("BJB"));
-        assert_eq!(leg["data"][0]["sh_id"], "bjb:55");
-        assert_eq!(leg["data"][0]["kor"], "BJB-K2");
-    }
-
-    #[test]
-    fn merges_jateng_into_semarang_solo_and_banyumas() {
-        let jtg_corridors = serde_json::json!({
-            "data": [
-                { "id": "10", "kor": "K1", "pref": "3" },
-                { "id": "11", "kor": "K2", "pref": "3" },
-                { "id": "12", "kor": "K3", "pref": "3" },
-                { "id": "13", "kor": "S1", "pref": "3" },
-                { "id": "14", "kor": "S2", "pref": "3" },
-                { "id": "15", "kor": "B1", "pref": "3" },
-                { "id": "16", "kor": "P1", "pref": "3" }
-            ]
-        });
-        let jtg_stops = serde_json::json!({
-            "data": [
-                { "sh_id": "101", "kor": "K1", "in_koridor": "K1|P1|S1", "color_koridor": "#111|#222|#333", "pref": "3" },
-                { "sh_id": "102", "kor": "S2", "in_koridor": "S1|S2|B1", "color_koridor": "#444|#555|#666", "pref": "3" },
-                { "sh_id": "103", "kor": "B1", "in_koridor": "B1", "color_koridor": "#777", "pref": "3" },
-                { "sh_id": "104", "kor": "P1", "in_koridor": "P1", "color_koridor": "#888", "pref": "3" }
-            ]
-        });
-
-        let mut smg = serde_json::json!({ "data": [{ "id": "1", "kor": "1", "pref": "0" }] });
-        merge_jateng_corridors(&mut smg, &jtg_corridors, "0");
-        let smg_codes: Vec<&str> = smg["data"].as_array().unwrap().iter().map(|r| r["kor"].as_str().unwrap()).collect();
-        assert_eq!(smg_codes, vec!["1", "K1", "K2", "K3"]);
-        assert_eq!(smg["data"][1]["source_pref"], "3");
-
-        let mut solo = serde_json::json!({ "data": [{ "id": "1", "kor": "K1", "pref": "60" }] });
-        merge_jateng_corridors(&mut solo, &jtg_corridors, "60");
-        let solo_codes: Vec<&str> = solo["data"].as_array().unwrap().iter().map(|r| r["kor"].as_str().unwrap()).collect();
-        assert_eq!(solo_codes, vec!["K1", "S1", "S2"]);
-
-        let mut bms = serde_json::json!({ "data": [{ "id": "1", "kor": "1", "pref": "59" }] });
-        merge_jateng_corridors(&mut bms, &jtg_corridors, "59");
-        let bms_codes: Vec<&str> = bms["data"].as_array().unwrap().iter().map(|r| r["kor"].as_str().unwrap()).collect();
-        assert_eq!(bms_codes, vec!["1", "B1"]);
-
-        let mut smg_stops = serde_json::json!({ "data": [] });
-        merge_jateng_stops(&mut smg_stops, &jtg_stops, "0");
-        assert_eq!(smg_stops["data"].as_array().unwrap().len(), 1);
-        assert_eq!(smg_stops["data"][0]["sh_id"], "jtg:101");
-        assert_eq!(smg_stops["data"][0]["in_koridor"], "K1");
-        assert_eq!(smg_stops["data"][0]["color_koridor"], "#111");
-
-        let mut solo_stops = serde_json::json!({ "data": [] });
-        merge_jateng_stops(&mut solo_stops, &jtg_stops, "60");
-        assert_eq!(solo_stops["data"].as_array().unwrap().len(), 2);
-        assert_eq!(solo_stops["data"][0]["kor"], "S1");
-        assert_eq!(solo_stops["data"][1]["in_koridor"], "S1|S2");
-
-        let mut leg = serde_json::json!({ "data": [{ "sh_id": "200", "kor": "B1", "in_koridor": "B1|S1", "color_koridor": "#aaa|#bbb", "pref": "3" }] });
-        rewrite_mirrored_jateng_leg_stops(&mut leg, "59");
-        assert_eq!(leg["data"][0]["sh_id"], "jtg:200");
-        assert_eq!(leg["data"][0]["pref"], "59");
-        assert_eq!(leg["data"][0]["in_koridor"], "B1");
+    fn parses_jakarta_only_flag_with_true_default() {
+        use crate::parse_jakarta_only_flag;
+        assert!(parse_jakarta_only_flag(None));
+        assert!(parse_jakarta_only_flag(Some("")));
+        assert!(parse_jakarta_only_flag(Some("  ")));
+        assert!(parse_jakarta_only_flag(Some("true")));
+        assert!(parse_jakarta_only_flag(Some("1")));
+        assert!(!parse_jakarta_only_flag(Some("false")));
+        assert!(!parse_jakarta_only_flag(Some(" FALSE ")));
+        assert!(!parse_jakarta_only_flag(Some("0")));
+        assert!(!parse_jakarta_only_flag(Some("no")));
+        assert!(!parse_jakarta_only_flag(Some("off")));
     }
 }

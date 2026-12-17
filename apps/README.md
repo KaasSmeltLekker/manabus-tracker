@@ -5,7 +5,7 @@ Folder ini menampung dua app utama ManaBus?:
 ```
 apps/
 ├─ web/          # Frontend Vue 3 + Vite + TS (Leaflet & MapLibre)
-└─ proxy/        # Backend Rust (axum + socketioxide + rust_socketio)
+└─ proxy/        # Backend Rust (axum + socketioxide)
 ```
 
 Endpoint publik `/api/v1` (read-only) bisa dilihat di [`../docs/public-api.md`](../docs/public-api.md). JANGAN PERNAH COMMIT CREDENTIALS! Save semuanya di `.env` lokal! D:

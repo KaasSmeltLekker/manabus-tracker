@@ -3,7 +3,7 @@ import { computed, defineAsyncComponent, onMounted, onBeforeUnmount, ref, watch 
 import { storeToRefs } from "pinia";
 import { apiUrl } from "./config";
 import { prefetchMapStyle } from "./mapStyle";
-import { CITY_PREF, currentRoute, goCorridor, goStop } from "./router";
+import { CITY_PREF, currentRoute, goCorridor, goHome, goStop } from "./router";
 import { getOperatorByCity, getRegionById } from "./stores/transitHelpers";
 import {
   contrastText,
@@ -695,6 +695,14 @@ watch(
       return;
     }
 
+    if (store.jakartaOnly && route.city !== "jakarta") {
+      store.disconnectLive();
+      store.setSelectedStop(null);
+      store.setSelectedCorridor(null);
+      goHome();
+      return;
+    }
+
     store.connectLive();
     store.loadCity(CITY_PREF[route.city]);
 
@@ -710,6 +718,23 @@ watch(
     }
   },
   { immediate: true },
+);
+
+watch(
+  () => store.jakartaOnly,
+  (jktOnly) => {
+    const route = currentRoute.value;
+    if (
+      jktOnly &&
+      (route.name === "city" ||
+        route.name === "all" ||
+        route.name === "corridor" ||
+        route.name === "stop") &&
+      route.city !== "jakarta"
+    ) {
+      goHome();
+    }
+  },
 );
 
 watch(

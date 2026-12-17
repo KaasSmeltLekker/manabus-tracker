@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
+import { storeToRefs } from "pinia";
 import { assetUrl } from "../config";
 import { prefetchMapStyle } from "../mapStyle";
 import { CITY_PREF, currentRoute, goAdmin, goCity, goHome, goRegion, type CityId } from "../router";
@@ -17,8 +18,17 @@ const HOMEPAGE_NOTE = "Made by Keju 🧀 with love <3";
 const logoUrl = assetUrl("logo.png");
 
 const store = useBusStore();
+const { jakartaOnly } = storeToRefs(store);
 const secretTaps: number[] = [];
 const cityQuery = ref("");
+
+onMounted(() => {
+  void store.fetchSiteConfig("3101");
+});
+
+function isCityPaused(city: CityId): boolean {
+  return jakartaOnly.value && city !== "jakarta";
+}
 
 const activeRegion = computed(() =>
   currentRoute.value.name === "region" ? getRegionById(currentRoute.value.region) : null,
@@ -47,7 +57,7 @@ const regionOperators = computed<Operator[]>(() =>
 const matchingCities = computed<Operator[]>(() => {
   const q = cityQuery.value.trim().toLowerCase();
   const base = activeRegion.value ? regionOperators.value : OPERATORS;
-  if (!q) return activeRegion.value ? base : [];
+  if (!q) return base;
   return base.filter(
     (op) =>
       op.label.toLowerCase().includes(q) ||
@@ -63,11 +73,12 @@ const showSearch = computed(
 );
 
 const showRegionsGrid = computed(
-  () => !activeRegion.value && !cityQuery.value.trim(),
+  () => REGIONS.length > 1 && !activeRegion.value && !cityQuery.value.trim(),
 );
 
 const shortcutOps = computed<Operator[]>(() =>
   shortcutCities.value
+    .filter((c) => !isCityPaused(c))
     .map((c) => OPERATORS.find((op) => op.city === c))
     .filter((op): op is Operator => op !== undefined),
 );
@@ -113,7 +124,9 @@ function warmCity(city: CityId) {
           <span class="home-wordmark">ManaBus?</span>
         </div>
         <p class="home-sub">Pelacak transum berbasis web</p>
-        <h1 class="home-title">{{ activeRegion ? activeRegion.label : "Pilih Wilayah" }}</h1>
+        <h1 class="home-title">
+          {{ activeRegion ? activeRegion.label : REGIONS.length > 1 ? "Pilih Wilayah" : "Pilih Kota" }}
+        </h1>
       </div>
 
       <div v-if="activeRegion || showSearch" class="home-controls">
@@ -144,7 +157,7 @@ function warmCity(city: CityId) {
           :placeholder="
             activeRegion
               ? `Cari kota atau operator di ${activeRegion.label}…`
-              : 'Cari kota, kode, atau operator (mis. BG, DA, Batik Solo, Tayo)…'
+              : 'Cari kota, kode, atau operator (mis. B, SB, YK, BD, Batik Solo)…'
           "
           aria-label="Cari kota, kode, atau operator"
         />
@@ -239,16 +252,17 @@ function warmCity(city: CityId) {
           :key="op.pref"
           type="button"
           class="city-btn"
-          :class="{ 'is-light-btn': op.accentFg === '#0f172a' }"
+          :disabled="isCityPaused(op.city)"
+          :class="[{ 'is-light-btn': op.accentFg === '#0f172a' }, { 'is-paused-btn': isCityPaused(op.city) }]"
           :style="{
             '--btn-bg': op.accent,
             '--btn-hover': op.accentHover,
             '--btn-fg': op.accentFg,
           }"
-          @mouseenter="warmCity(op.city)"
-          @focus="warmCity(op.city)"
-          @touchstart.passive="warmCity(op.city)"
-          @click="goCity(op.city)"
+          @mouseenter="!isCityPaused(op.city) && warmCity(op.city)"
+          @focus="!isCityPaused(op.city) && warmCity(op.city)"
+          @touchstart.passive="!isCityPaused(op.city) && warmCity(op.city)"
+          @click="!isCityPaused(op.city) && goCity(op.city)"
         >
           <span class="city-top">
             <span class="city-title-group">
@@ -256,6 +270,7 @@ function warmCity(city: CityId) {
               <span class="city-name">{{ op.label }}</span>
             </span>
             <svg
+              v-if="!isCityPaused(op.city)"
               class="city-chevron"
               viewBox="0 0 20 20"
               width="18"
@@ -270,7 +285,7 @@ function warmCity(city: CityId) {
               <path d="M7.5 5l5 5-5 5" />
             </svg>
           </span>
-          <span class="city-operator">{{ op.name }}</span>
+          <span class="city-operator">{{ isCityPaused(op.city) ? "Coming soon" : op.name }}</span>
         </button>
       </div>
 
@@ -420,6 +435,11 @@ function warmCity(city: CityId) {
 }
 .city-btn:active:not(:disabled) {
   opacity: 0.94;
+}
+.city-btn.is-paused-btn {
+  opacity: 0.56;
+  cursor: not-allowed;
+  filter: grayscale(0.45);
 }
 .city-top {
   width: 100%;
