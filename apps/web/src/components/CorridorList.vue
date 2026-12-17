@@ -100,6 +100,10 @@ const TRANSIT_MAPS: Record<string, { href: string; meta: string }> = {
     href: "https://upload.wikimedia.org/wikipedia/commons/6/65/Transit_Network_Map_of_Makassar.pdf",
     meta: "Peta Jaringan Transportasi Makassar",
   },
+  "71": {
+    href: "https://s.id/TransitMapBPN",
+    meta: "s.id/TransitMapBPN",
+  },
 };
 
 const transitMap = computed(() => TRANSIT_MAPS[pref.value] ?? null);
@@ -420,6 +424,12 @@ function onSelectStop(stop: BusStop, preferredCode?: string, targetCity?: CityId
 }
 .corridor-list.search-only-empty {
   height: auto;
+}
+.corridor-list.search-only-empty .list-scroll {
+  padding-bottom: 14px;
+}
+.corridor-list.search-only-empty .transit-map-btn {
+  margin-bottom: 0;
 }
 .search-wrap {
   padding: 12px 14px;

@@ -468,44 +468,45 @@ function syncRoutes() {
   if (isJakarta.value && !showRouteLines.value) return;
   const focused = selectedCorridor.value !== null;
   const lines = visibleCorridorLines.value;
-  const denseNetwork = isJakarta.value && !focused && lines.length > 30;
+  const denseNetwork = isJakarta.value && !focused && lines.length > 20;
   const casingWeight = denseNetwork ? 3.8 : focused ? 8 : 5.5;
   const lineWeight = denseNetwork ? 2.4 : focused ? 5 : 3.5;
   const lineOpacity = denseNetwork ? 0.72 : focused ? 0.95 : 0.82;
 
-  for (const line of lines) {
-    const casingColor =
-      theme.value === "light"
-        ? isLightColor(line.color)
-          ? "#475569"
-          : "#ffffff"
-        : isDarkColor(line.color)
-          ? "#d6d0c4"
-          : "#181511";
-    const casingOpacity = denseNetwork
-      ? 0.6
-      : theme.value === "light"
-        ? focused
-          ? 0.95
-          : 0.88
-        : isDarkColor(line.color)
+  if (!denseNetwork) {
+    for (const line of lines) {
+      const casingColor =
+        theme.value === "light"
+          ? isLightColor(line.color)
+            ? "#475569"
+            : "#ffffff"
+          : isDarkColor(line.color)
+            ? "#d6d0c4"
+            : "#181511";
+      const casingOpacity =
+        theme.value === "light"
           ? focused
-            ? 0.85
-            : 0.65
-          : focused
-            ? 0.92
-            : 0.78;
-    for (const segment of line.segments) {
-      L.polyline(segment, {
-        pane: "routesPane",
-        renderer: routeRenderer,
-        color: casingColor,
-        weight: casingWeight,
-        opacity: casingOpacity,
-        lineCap: "round",
-        lineJoin: "round",
-        interactive: false,
-      }).addTo(routeCasingLayer);
+            ? 0.95
+            : 0.88
+          : isDarkColor(line.color)
+            ? focused
+              ? 0.85
+              : 0.65
+            : focused
+              ? 0.92
+              : 0.78;
+      for (const segment of line.segments) {
+        L.polyline(segment, {
+          pane: "routesPane",
+          renderer: routeRenderer,
+          color: casingColor,
+          weight: casingWeight,
+          opacity: casingOpacity,
+          lineCap: "round",
+          lineJoin: "round",
+          interactive: false,
+        }).addTo(routeCasingLayer);
+      }
     }
   }
 
@@ -683,14 +684,30 @@ function syncStops() {
     if (!focusedStopMode) {
       const bounds = map.getBounds().pad(0.2);
       const inView = targetStops.filter((st) => bounds.contains([st.lat, st.lng]));
-      const cap = isLowEndDevice ? 300 : isTouchDevice ? 450 : 700;
+      const cap = isLowEndDevice ? 220 : isTouchDevice ? 300 : 450;
       if (inView.length > cap) {
-        const sampled: typeof inView = [];
-        const step = inView.length / cap;
-        for (let i = 0; i < cap; i++) {
-          sampled.push(inView[Math.floor(i * step)]);
+        const hubs = inView.filter((st) => st.isHalte === true);
+        if (hubs.length >= cap) {
+          const sampled: typeof hubs = [];
+          const step = hubs.length / cap;
+          for (let i = 0; i < cap; i++) {
+            sampled.push(hubs[Math.floor(i * step)]);
+          }
+          targetStops = sampled;
+        } else {
+          const nonHubs = inView.filter((st) => st.isHalte !== true);
+          const rem = cap - hubs.length;
+          const sampled: typeof nonHubs = [];
+          if (nonHubs.length <= rem) {
+            sampled.push(...nonHubs);
+          } else {
+            const step = nonHubs.length / rem;
+            for (let i = 0; i < rem; i++) {
+              sampled.push(nonHubs[Math.floor(i * step)]);
+            }
+          }
+          targetStops = [...hubs, ...sampled];
         }
-        targetStops = sampled;
       } else {
         targetStops = inView;
       }
@@ -787,7 +804,7 @@ function onMapVisibilityChange() {
 function scheduleSyncMarkers() {
   if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
   if (markerRafId !== null || markerThrottleTimer !== null) return;
-  const minIntervalMs = isLowEndDevice ? 250 : isTouchDevice ? 120 : 0;
+  const minIntervalMs = isLowEndDevice ? 350 : isTouchDevice ? 200 : isJakarta.value ? 150 : 0;
   const elapsed = performance.now() - lastMarkerSyncMs;
   const run = () => {
     markerRafId = requestAnimationFrame(() => {
@@ -1434,7 +1451,6 @@ watch(
   align-items: center;
   justify-content: center;
   pointer-events: none;
-  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.65));
 }
 .bus-arrow svg {
   pointer-events: none;
@@ -1451,15 +1467,6 @@ watch(
 }
 .bus-arrow.stale {
   opacity: 0.45;
-  filter: saturate(0.4) drop-shadow(0 1px 2px rgba(0, 0, 0, 0.5));
-}
-@media (max-width: 768px) {
-  .bus-arrow {
-    filter: none;
-  }
-  .bus-arrow.stale {
-    filter: saturate(0.4);
-  }
 }
 .user-loc-icon {
   background: transparent;

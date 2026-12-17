@@ -685,54 +685,70 @@ watch(
   { immediate: true },
 );
 
-watch([currentRoute, corridors, stops], ([route, list]) => {
-  if (route.name === "home" || route.name === "region" || route.name === "admin") {
-    store.disconnectLive();
-    store.setSelectedStop(null);
-    store.setSelectedCorridor(null);
-    document.title =
-      route.name === "admin"
-        ? "Admin Panel · ManaBus?"
-        : route.name === "region"
-          ? `${getRegionById(route.region).label} · ManaBus?`
-          : "ManaBus? · Pelacak transum berbasis web";
-    return;
-  }
+watch(
+  currentRoute,
+  (route) => {
+    if (route.name === "home" || route.name === "region" || route.name === "admin") {
+      store.disconnectLive();
+      store.setSelectedStop(null);
+      store.setSelectedCorridor(null);
+      return;
+    }
 
-  store.connectLive();
-  store.loadCity(CITY_PREF[route.city]);
+    store.connectLive();
+    store.loadCity(CITY_PREF[route.city]);
 
-  if (route.name === "stop") {
-    store.setSelectedCorridor(null);
-    store.setSelectedStop(route.stopId);
-    const stop = selectedStop.value;
-    document.title = stop ? `${stop.sh_name} · ManaBus?` : "Kedatangan Halte · ManaBus?";
-  } else if (route.name === "corridor") {
-    store.setSelectedStop(null);
-    store.setSelectedCorridor(route.code);
-    const found = findCorridorByCode(list, route.code);
-    const tjMeta =
-      route.city === "jakarta"
-        ? (focusedTjRoute.value && sameCorridorCode(focusedTjRoute.value.code, route.code)
-            ? focusedTjRoute.value
-            : tjAllRoutes.value.find((item) => sameCorridorCode(item.code, route.code)))
-        : null;
-    const label = corridorBadgeLabel(
-      found ? corridorCode(found) : route.code,
-      CITY_PREF[route.city],
-    );
-    const displayName = found ? corridorDisplayName(found) : tjMeta?.name;
-    document.title = displayName ? `${label} ${displayName} · ManaBus?` : `${label} · ManaBus?`;
-  } else if (route.name === "city") {
-    store.setSelectedStop(null);
-    store.setSelectedCorridor(null);
-    document.title = `${store.operator.label} · ManaBus?`;
-  } else if (route.name === "all") {
-    store.setSelectedStop(null);
-    store.setSelectedCorridor(null);
-    document.title = `Semua Rute ${store.operator.label} · ManaBus?`;
-  }
-}, { immediate: true });
+    if (route.name === "stop") {
+      store.setSelectedCorridor(null);
+      store.setSelectedStop(route.stopId);
+    } else if (route.name === "corridor") {
+      store.setSelectedStop(null);
+      store.setSelectedCorridor(route.code);
+    } else {
+      store.setSelectedStop(null);
+      store.setSelectedCorridor(null);
+    }
+  },
+  { immediate: true },
+);
+
+watch(
+  [currentRoute, corridors, stops, selectedStop, focusedTjRoute],
+  ([route, list]) => {
+    if (route.name === "home" || route.name === "region" || route.name === "admin") {
+      document.title =
+        route.name === "admin"
+          ? "Admin Panel · ManaBus?"
+          : route.name === "region"
+            ? `${getRegionById(route.region).label} · ManaBus?`
+            : "ManaBus? · Pelacak transum berbasis web";
+      return;
+    }
+    if (route.name === "stop") {
+      const stop = selectedStop.value;
+      document.title = stop ? `${stop.sh_name} · ManaBus?` : "Kedatangan Halte · ManaBus?";
+    } else if (route.name === "corridor") {
+      const found = findCorridorByCode(list, route.code);
+      const tjMeta =
+        route.city === "jakarta"
+          ? (focusedTjRoute.value && sameCorridorCode(focusedTjRoute.value.code, route.code)
+              ? focusedTjRoute.value
+              : tjAllRoutes.value.find((item) => sameCorridorCode(item.code, route.code)))
+          : null;
+      const label = corridorBadgeLabel(
+        found ? corridorCode(found) : route.code,
+        CITY_PREF[route.city],
+      );
+      const displayName = found ? corridorDisplayName(found) : tjMeta?.name;
+      document.title = displayName ? `${label} ${displayName} · ManaBus?` : `${label} · ManaBus?`;
+    } else if (route.name === "city") {
+      document.title = `${store.operator.label} · ManaBus?`;
+    } else if (route.name === "all") {
+      document.title = `Semua Rute ${store.operator.label} · ManaBus?`;
+    }
+  },
+  { immediate: true },
+);
 </script>
 
 <template>

@@ -894,6 +894,8 @@ const tjRouteCache = new Map<string, FocusedTjRoute>();
 let tjNetworkPromise: Promise<void> | null = null;
 let tjNetworkPollTimer: ReturnType<typeof setTimeout> | null = null;
 let tjNetworkPollAttempts = 0;
+let tjNetworkUpdatedAt = 0;
+let tjNetworkLastFetchMs = 0;
 
 function cancelTjNetworkPoll(): void {
   if (tjNetworkPollTimer !== null) {
@@ -2264,45 +2266,67 @@ export const useBusStore = defineStore("buses", {
 
     async fetchTjNetwork(force = false) {
       if (!force && this.tjNetworkReady && this.tjAllRoutes.length > 0) return;
+      if (!force && tjNetworkLastFetchMs > 0 && Date.now() - tjNetworkLastFetchMs < 4000) return;
       if (tjNetworkPromise) return tjNetworkPromise;
+      tjNetworkLastFetchMs = Date.now();
       tjNetworkPromise = (async () => {
         try {
           const resp = await fetch(apiUrl("/api/network?pref=3101"), {
             cache: force ? "no-store" : "no-cache",
           });
-          if (!resp.ok) return;
+          if (!resp.ok) {
+            if (resp.status === 429) {
+              cancelTjNetworkPoll();
+            }
+            return;
+          }
           const json = await resp.json();
-          const rawRoutes = Array.isArray(json?.routes) ? (json.routes as unknown[]) : [];
-          const routes: FocusedTjRoute[] = [];
-          for (const row of rawRoutes) {
-            const rawCode =
-              row && typeof row === "object"
-                ? String((row as Record<string, unknown>).code ?? "")
-                : "";
-            const parsed = parseTjRoutePayload(row, rawCode);
-            if (parsed) routes.push(parsed);
-          }
-          const stops = parseTjNetworkStops(json?.stops);
+          const updatedAt = typeof json?.updated_at === "number" ? json.updated_at : 0;
           const ready = Boolean(json?.ready);
-          this.tjAllRoutes = routes;
-          this.tjAllStops = stops;
-          this.tjNetworkReady = ready;
-          if (this.pref === "3101") {
-            this.corridors = buildTjBrtCorridors(routes);
-            this.stops = stops;
-            this.loadingCorridors = !ready && this.corridors.length === 0;
+          const changed =
+            this.tjAllStops.length === 0 ||
+            updatedAt === 0 ||
+            updatedAt !== tjNetworkUpdatedAt ||
+            (ready && !this.tjNetworkReady);
+
+          if (changed) {
+            const rawRoutes = Array.isArray(json?.routes) ? (json.routes as unknown[]) : [];
+            const routes: FocusedTjRoute[] = [];
+            for (const row of rawRoutes) {
+              const rawCode =
+                row && typeof row === "object"
+                  ? String((row as Record<string, unknown>).code ?? "")
+                  : "";
+              const parsed = parseTjRoutePayload(row, rawCode);
+              if (parsed) routes.push(parsed);
+            }
+            const stops = parseTjNetworkStops(json?.stops);
+            tjNetworkUpdatedAt = updatedAt;
+            this.tjAllRoutes = routes;
+            this.tjAllStops = stops;
+            this.tjNetworkReady = ready;
+            if (this.pref === "3101") {
+              this.corridors = buildTjBrtCorridors(routes);
+              this.stops = stops;
+              this.loadingCorridors = !ready && this.corridors.length === 0;
+            }
+            this.busesVersion++;
+          } else {
+            this.tjNetworkReady = ready;
+            if (this.pref === "3101" && this.loadingCorridors && (ready || this.corridors.length > 0)) {
+              this.loadingCorridors = false;
+            }
           }
-          this.busesVersion++;
 
           cancelTjNetworkPoll();
-          if (!ready && this.pref === "3101" && tjNetworkPollAttempts < 10) {
+          if (!ready && this.pref === "3101" && tjNetworkPollAttempts < 6) {
             tjNetworkPollAttempts++;
             tjNetworkPollTimer = setTimeout(() => {
               tjNetworkPollTimer = null;
               if (this.pref === "3101" && !this.tjNetworkReady) {
                 void this.fetchTjNetwork(true);
               }
-            }, 2500);
+            }, 5000);
           } else if (ready) {
             tjNetworkPollAttempts = 0;
           }

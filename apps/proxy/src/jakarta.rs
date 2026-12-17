@@ -600,9 +600,34 @@ impl JakartaClient {
                             (idx, item, res)
                         }
                     })
-                    .buffer_unordered(6)
+                    .buffer_unordered(4)
                     .collect()
                     .await;
+            let retry_indices: Vec<usize> = results
+                .iter()
+                .filter_map(|(idx, _, res)| if res.is_err() { Some(*idx) } else { None })
+                .collect();
+            if !retry_indices.is_empty() {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                let retries: Vec<(usize, TjCatalogRoute, anyhow::Result<Value>)> =
+                    futures_util::stream::iter(retry_indices)
+                        .map(|idx| {
+                            let this = Arc::clone(self);
+                            let item = chunk_vec[idx].clone();
+                            async move {
+                                let res = this.fetch_route_detail_upstream(&item.code).await;
+                                (idx, item, res)
+                            }
+                        })
+                        .buffer_unordered(3)
+                        .collect()
+                        .await;
+                for retry in retries {
+                    if let Some(slot) = results.iter_mut().find(|(i, _, _)| *i == retry.0) {
+                        *slot = retry;
+                    }
+                }
+            }
             results.sort_by_key(|(idx, _, _)| *idx);
 
             for (_, item, res) in results {
@@ -670,6 +695,17 @@ impl JakartaClient {
             }
 
             let is_last = chunk_idx + 1 == chunk_count;
+            let brt_loaded = route_summaries
+                .iter()
+                .filter(|r| {
+                    r.get("code")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| BRT_CORRIDORS.contains(&c))
+                })
+                .count();
+            let enough_routes = route_summaries.len() >= (total_routes / 2).max(1)
+                && (brt_split == 0 || brt_loaded >= (brt_split + 1) / 2);
+            let snapshot_ready = is_last && enough_routes;
             let (stops_json, slug_to_raw, raw_to_slug) = build_stops_json(&stop_map);
             let coords_acc: HashMap<String, (f64, f64)> = stop_map
                 .iter()
@@ -678,7 +714,7 @@ impl JakartaClient {
             let snapshot = build_network_snapshot(
                 &route_summaries,
                 &stops_json,
-                is_last,
+                snapshot_ready,
                 route_summaries.len(),
                 total_routes,
             );
@@ -715,8 +751,25 @@ impl JakartaClient {
                 *guard = snapshot;
             }
             if is_last {
-                self.network_ready.store(true, Ordering::Release);
+                self.network_ready.store(snapshot_ready, Ordering::Release);
             }
+        }
+
+        let brt_loaded = route_summaries
+            .iter()
+            .filter(|r| {
+                r.get("code")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| BRT_CORRIDORS.contains(&c))
+            })
+            .count();
+        if route_summaries.len() < (total_routes / 2).max(1)
+            || (brt_split > 0 && brt_loaded < (brt_split + 1) / 2)
+        {
+            anyhow::bail!(
+                "jakarta network index incomplete ({}/{total_routes} routes, {brt_loaded}/{brt_split} brt)",
+                route_summaries.len()
+            );
         }
 
         tracing::info!(
@@ -1598,7 +1651,8 @@ pub(crate) fn spawn_stream(
 pub(crate) fn slugify_stop_name(name: &str) -> String {
     const MAX_SLUG_LEN: usize = 22;
     let trimmed = name.trim();
-    let without_brt = if trimmed.len() > 6 && trimmed[trimmed.len() - 6..].eq_ignore_ascii_case(" - brt") {
+    let bytes = trimmed.as_bytes();
+    let without_brt = if bytes.len() > 6 && bytes[bytes.len() - 6..].eq_ignore_ascii_case(b" - brt") {
         trimmed[..trimmed.len() - 6].trim()
     } else {
         trimmed
@@ -1861,6 +1915,8 @@ mod tests {
     fn slugifies_and_shortens_stop_names() {
         assert_eq!(slugify_stop_name("Petojo"), "petojo");
         assert_eq!(slugify_stop_name("Petojo - BRT"), "petojo");
+        assert_eq!(slugify_stop_name("Halte Tes Panjang\u{00a0}A12345"), "halte-tes-panjang");
+        assert_eq!(slugify_stop_name("Halte Uji\u{00a0} - BRT"), "halte-uji");
         assert_eq!(slugify_stop_name("Monumen Nasional"), "monumen-nasional");
         let long_slug = slugify_stop_name("Simpang Pramuka Pemuda Rawamangun Selatan");
         assert!(long_slug.len() <= 22);
